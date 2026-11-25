@@ -1,0 +1,9 @@
+{
+  "name": "case-flow-pwa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Case Flow progressive web app",
+  "dependencies": {
+    "@azure/msal-browser": "5.29.0"
+  }
+}
