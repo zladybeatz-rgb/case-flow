@@ -6,14 +6,6 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
-function applyTheme(theme = localStorage.getItem('cf_theme') || 'dark') {
-  const selected = theme === 'light' ? 'light' : 'dark';
-  document.documentElement.dataset.theme = selected;
-  document.documentElement.style.colorScheme = selected;
-  const meta = $('meta[name="theme-color"]'); if (meta) meta.content = selected === 'light' ? '#f3efe5' : '#08090f';
-  return selected;
-}
-applyTheme();
 
 const HEAD_FIELDS = [
   ['present', 'Present', 'Who was there'],
@@ -108,123 +100,11 @@ const wrap = rq => new Promise((res, rej) => { rq.onsuccess = () => res(rq.resul
 const DB = {
   all: n => wrap(st(n).getAll()),
   get: (n, id) => wrap(st(n).get(id)),
-  put: (n, o) => {
-    const rec = { ...o, syncId: o.syncId || crypto.randomUUID(), _syncUpdatedAt: cloudApplying ? (o._syncUpdatedAt || Date.now()) : Date.now() };
-    return wrap(st(n, 'readwrite').put(rec)).then(id => { scheduleCloudSync(); return id; });
-  },
-  del: async (n, id) => {
-    const rec = await wrap(st(n).get(id));
-    if (rec?.syncId) {
-      const deleted = JSON.parse(localStorage.getItem('cf_cloud_deleted') || '{}');
-      deleted[`${n}:${rec.syncId}`] = Date.now(); localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted));
-    }
-    await wrap(st(n, 'readwrite').delete(id)); scheduleCloudSync();
-  },
+  put: (n, o) => wrap(st(n, 'readwrite').put(o)),
+  del: (n, id) => wrap(st(n, 'readwrite').delete(id)),
   clear: n => wrap(st(n, 'readwrite').clear()),
   notesFor: id => wrap(st('notes').index('clientId').getAll(id)),
 };
-
-/* ================= Optional Supabase cloud sync ================= */
-const CLOUD_TABLES = ['clients', 'notes', 'reminders'];
-let cloud = null, cloudUser = null, cloudSyncing = null, cloudTimer = null, cloudApplying = false;
-const cloudConfigured = () => !!(window.CASEFLOW_SUPABASE?.url && window.CASEFLOW_SUPABASE?.anonKey && window.supabase?.createClient);
-function scheduleCloudSync() {
-  if (!cloudUser || cloudApplying || !navigator.onLine) return;
-  clearTimeout(cloudTimer); cloudTimer = setTimeout(() => syncCloud({ quiet: true }).catch(() => {}), 1800);
-}
-function mergeRecords(a, b) {
-  const out = new Map();
-  for (const item of [...(a || []), ...(b || [])]) {
-    if (!item?.syncId) continue;
-    const prev = out.get(item.syncId);
-    if (!prev || Number(item._syncUpdatedAt || 0) >= Number(prev._syncUpdatedAt || 0)) out.set(item.syncId, item);
-  }
-  return [...out.values()];
-}
-async function syncCloud({ quiet = false } = {}) {
-  if (!cloud || !cloudUser || !navigator.onLine) { if (!quiet) toast('Sign in and connect to the internet to sync.'); return false; }
-  if (cloudSyncing) return cloudSyncing;
-  cloudSyncing = (async () => {
-    cloudApplying = true;
-    try {
-      const local = {};
-      for (const table of CLOUD_TABLES) {
-        local[table] = await DB.all(table);
-        for (const rec of local[table]) {
-          if (!rec.syncId || !rec._syncUpdatedAt) {
-            rec.syncId ||= crypto.randomUUID(); rec._syncUpdatedAt ||= Date.now();
-            await wrap(st(table, 'readwrite').put(rec));
-          }
-        }
-      }
-      const clientsByLocalId = new Map(local.clients.map(c => [String(c.id), c.syncId]));
-      for (const table of ['notes', 'reminders']) for (const rec of local[table]) {
-        const clientSyncId = clientsByLocalId.get(String(rec.clientId));
-        if (clientSyncId) rec.clientSyncId = clientSyncId;
-      }
-      const deletedLocal = JSON.parse(localStorage.getItem('cf_cloud_deleted') || '{}');
-      const { data: remoteRow, error: readError } = await cloud.from('caseflow_cloud').select('payload').eq('user_id', cloudUser.id).maybeSingle();
-      if (readError) throw readError;
-      const remote = remoteRow?.payload || {};
-      const deleted = { ...(remote.deleted || {}) };
-      for (const [key, time] of Object.entries(deletedLocal)) deleted[key] = Math.max(Number(deleted[key] || 0), Number(time));
-      const records = {};
-      for (const table of CLOUD_TABLES) {
-        records[table] = mergeRecords(remote.records?.[table], local[table]).filter(rec => Number(deleted[`${table}:${rec.syncId}`] || 0) < Number(rec._syncUpdatedAt || 0));
-      }
-
-      const oldBySyncId = {};
-      for (const table of CLOUD_TABLES) oldBySyncId[table] = new Map(local[table].filter(x => x.syncId).map(x => [x.syncId, x]));
-      for (const table of CLOUD_TABLES) await DB.clear(table);
-      const clientIdBySyncId = new Map();
-      for (const c of records.clients) {
-        const old = oldBySyncId.clients.get(c.syncId);
-        const { id: remoteId, ...clientData } = c;
-        const id = await DB.put('clients', { ...clientData, ...(old ? { id: old.id } : {}) });
-        clientIdBySyncId.set(c.syncId, id);
-      }
-      for (const table of ['notes', 'reminders']) for (const rec of records[table]) {
-        const old = oldBySyncId[table].get(rec.syncId);
-        const { id: remoteId, ...recordData } = rec;
-        const clientId = rec.clientSyncId ? clientIdBySyncId.get(rec.clientSyncId) : rec.clientId;
-        await DB.put(table, { ...recordData, ...(old ? { id: old.id } : {}), ...(clientId == null ? {} : { clientId }) });
-      }
-      const payload = { version: 1, records, deleted, syncedAt: new Date().toISOString() };
-      const { error: writeError } = await cloud.from('caseflow_cloud').upsert({ user_id: cloudUser.id, payload, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
-      if (writeError) throw writeError;
-      localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted));
-      if (!quiet) toast('Your notes and reminders are synced.');
-      return true;
-    } finally { cloudApplying = false; cloudSyncing = null; }
-  })();
-  return cloudSyncing;
-}
-function decodeVapidKey(value) {
-  const padded = value.replace(/-/g, '+').replace(/_/g, '/');
-  return Uint8Array.from(atob(padded + '='.repeat((4 - padded.length % 4) % 4)), c => c.charCodeAt(0));
-}
-async function registerPushSubscription({ ask = false } = {}) {
-  const publicKey = window.CASEFLOW_SUPABASE?.vapidPublicKey;
-  if (!cloud || !cloudUser) throw new Error('Sign in before enabling push reminders.');
-  if (!publicKey) throw new Error('Push setup is incomplete. Add the VAPID public key first.');
-  if (!('PushManager' in window) || !('serviceWorker' in navigator) || !('Notification' in window)) throw new Error('This browser does not support push reminders. On iPhone, add Case Flow to the Home Screen.');
-  let permission = Notification.permission;
-  if (permission === 'default' && ask) permission = await Notification.requestPermission();
-  if (permission !== 'granted') throw new Error(permission === 'denied' ? 'Notifications are blocked in this browser’s site settings.' : 'Allow notifications to enable push reminders.');
-  const reg = await navigator.serviceWorker.ready;
-  const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeVapidKey(publicKey) });
-  const j = sub.toJSON();
-  const { error } = await cloud.from('push_subscriptions').upsert({ user_id: cloudUser.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, updated_at: new Date().toISOString() }, { onConflict: 'endpoint' });
-  if (error) throw error;
-}
-async function initCloud() {
-  if (!cloudConfigured()) return;
-  cloud = window.supabase.createClient(window.CASEFLOW_SUPABASE.url, window.CASEFLOW_SUPABASE.anonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
-  const { data } = await cloud.auth.getSession(); cloudUser = data.session?.user || null;
-  cloud.auth.onAuthStateChange((_event, session) => { cloudUser = session?.user || null; if (cloudUser) syncCloud({ quiet: true }).catch(() => {}); });
-  if (cloudUser && navigator.onLine) await syncCloud({ quiet: true }).catch(() => {});
-}
-window.addEventListener('online', () => scheduleCloudSync());
 
 /* ================= Dialogs ================= */
 function openDialog(html, cls = '') {
@@ -490,7 +370,8 @@ function reminderDialog(clientId, defaultTitle) {
       const time = new Date($('#rd').value).getTime(), repeat = $('#rr').checked;
       if (!$('#rt').value.trim() || isNaN(time)) { e.preventDefault(); $('#rerr').textContent = 'Add a title and a time.'; return; }
       if (!repeat && time <= Date.now()) { e.preventDefault(); $('#rerr').textContent = 'Pick a time in the future.'; return; }
-      d.dataset.rec = JSON.stringify({ title: $('#rt').value.trim(), time, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', clientId, repeatDaily: repeat, done: false });
+      d.dataset.rec = JSON.stringify({ title: $('#rt').value.trim(), time, clientId, repeatDaily: repeat, done: false });
+      if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
     });
     d.onclose = async () => {
       if (d.returnValue !== 'ok' || !d.dataset.rec) return res(false);
@@ -819,81 +700,39 @@ async function remindersView() {
   const rs = await DB.all('reminders');
   const names = Object.fromEntries((await DB.all('clients')).map(c => [c.id, c.name]));
   rs.sort((a, b) => (a.done - b.done) || (a.time - b.time));
-  app.innerHTML = `<header class="hero"><h1>Reminders</h1><p>${cloudConfigured() ? 'Push alerts while Case Flow is closed work after you sign in, sync, and enable push in Settings.' : 'Sign-in and cloud push setup are needed for alerts while Case Flow is closed.'} While it is open, reminders alert here.</p></header>
+  app.innerHTML = `<header class="hero"><h1>Reminders</h1><p>Alerts ring while Case Flow is open. For alarms when it’s closed, add a reminder to your phone calendar.</p></header>
     <button class="btn" id="newrem" type="button">New reminder</button>
     ${rs.length ? `<ul class="list" style="margin-top:1rem">${rs.map(r => `<li class="row ${r.done ? '' : 'live'}"><div class="grow"><b>${esc(r.title)}</b><span>${fmtDT(r.time)}${r.repeatDaily ? ' · daily' : r.done ? ' · done' : ''}<br>${esc(names[r.clientId] || 'General')}</span></div>
-      <button class="icon-btn" data-rem="${r.id}" aria-label="Delete reminder">${ICON_TRASH}</button></li>`).join('')}</ul>` : '<p class="empty">No reminders yet. Add one for paperwork or a client follow-up.</p>'}`;
+      ${r.done ? '' : `<button class="btn small ghost" data-ics="${r.id}" type="button">Calendar</button>`}<button class="icon-btn" data-rem="${r.id}" aria-label="Delete reminder">${ICON_TRASH}</button></li>`).join('')}</ul>` : '<p class="empty">No reminders yet. Add one for paperwork or a client follow-up.</p>'}`;
   $('#newrem').onclick = async () => { if (await reminderDialog(0, '')) remindersView(); };
   $$('[data-rem]').forEach(b => b.onclick = async () => { await DB.del('reminders', +b.dataset.rem); remindersView(); });
+  $$('[data-ics]').forEach(b => b.onclick = () => { const r = rs.find(x => x.id === +b.dataset.ics); download('case-flow-reminder.ics', icsText(r), 'text/calendar'); });
 }
 
 async function settingsView() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
-  const isLight = document.documentElement.dataset.theme === 'light';
-  const cloudSection = !cloudConfigured()
-    ? '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Supabase setup is needed before you can sign in. Follow SUPABASE-SETUP.md, then add the project URL and public key to supabase-config.js.</p></section>'
-    : cloudUser
-      ? `<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Signed in as ${esc(cloudUser.email || 'your account')}. Notes and reminders sync to this account.</p><div class="actions"><button class="btn" id="syncnow" type="button">Sync now</button>${window.CASEFLOW_SUPABASE?.vapidPublicKey ? '<button class="btn ghost" id="pushon" type="button">Enable push reminders</button>' : '<span class="hint">Add the VAPID public key in supabase-config.js after setup to enable push.</span>'}<button class="btn ghost" id="signout" type="button">Sign out</button></div><p class="hint" id="cloudstatus" role="status"></p></section>`
-      : '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Sign in on each device to sync notes and reminders. Your existing device data will be merged into this account on first sync.</p><label for="cloudemail">Email</label><input id="cloudemail" type="email" autocomplete="email"><label for="cloudpass" style="margin-top:.6rem">Password</label><input id="cloudpass" type="password" autocomplete="current-password"><div class="actions"><button class="btn" id="cloudlogin" type="button">Sign in</button><button class="btn ghost" id="cloudsignup" type="button">Create account</button></div><p class="hint" id="cloudstatus" role="status"></p></section>';
   app.innerHTML = `<header class="hero"><h1>Settings</h1></header>
-    <section class="section card"><h2 style="margin-top:0">Appearance</h2>
-      <p class="hint">Choose the look that feels comfortable. Your choice is saved on this device; the accent color follows AROHA’s centre for the current weekday.</p>
-      <label class="switchrow compact theme-switch"><input id="themeToggle" type="checkbox" role="switch" aria-label="Use light appearance" ${isLight ? 'checked' : ''}><span>Light appearance <small id="themeName">${isLight ? 'On' : 'Off · dark appearance active'}</small></span></label></section>
     <section class="section card"><h2 style="margin-top:0">Screen lock</h2>
       <p class="hint">${hasPin() ? 'A PIN is set. Case Flow locks after a minute in the background.' : 'Add a PIN so nobody can open your notes if they pick up your phone. It’s a screen lock, not encryption.'}</p>
       <button class="btn ghost" id="setpin" type="button">${hasPin() ? 'Change PIN' : 'Set a PIN'}</button>
       ${hasPin() ? '<button class="btn ghost danger-text" id="rmpin" type="button">Remove PIN</button>' : ''}</section>
-    ${cloudSection}
     <section class="section card"><h2 style="margin-top:0">Notifications</h2>
-      <p class="hint">${perm === 'granted' ? 'Device notifications are allowed.' : perm === 'denied' ? 'Notifications are blocked. Allow them in your browser’s site settings.' : perm === 'unsupported' ? 'This browser doesn’t support notifications. On iPhone, add Case Flow to your Home Screen first.' : 'Allow push reminders from your signed-in account so they can arrive when Case Flow is closed.'}</p>
-      ${perm === 'default' && !cloudUser ? '<p class="hint">Sign in first, then enable push from the account section above.</p>' : ''}</section>
+      <p class="hint">${perm === 'granted' ? 'Notifications are on.' : perm === 'denied' ? 'Notifications are blocked. Allow them in your browser’s site settings.' : perm === 'unsupported' ? 'This browser doesn’t support notifications. On iPhone, add Case Flow to your Home Screen first.' : 'Allow notifications so reminders can alert you while the app is in the background.'}</p>
+      ${perm === 'default' ? '<button class="btn ghost" id="notif" type="button">Allow notifications</button>' : ''}</section>
     <section class="section card"><h2 style="margin-top:0">Send notes to</h2>
       <p class="hint">Your email address. It stays on this phone. When you tap Send to my email, it’s copied so you can paste it into the To box.</p>
       <input id="mail" type="email" autocomplete="email" aria-label="Your email address" value="${esc(localStorage.getItem('cf_email') || '')}">
       <button class="btn ghost" id="savemail" type="button">Save email</button></section>
     <section class="section card"><h2 style="margin-top:0">Backup</h2>
-      <p class="hint">${cloudUser ? 'Cloud sync keeps clients, notes, and reminders in your account. A separate export is still useful as a backup.' : 'Your data lives only on this device. If you clear browser data or change phones it’s gone, so export a backup regularly.'} The backup file is not encrypted, so store it somewhere private.</p>
+      <p class="hint">Your data lives only on this device. If you clear browser data or change phones it’s gone, so export a backup regularly. The backup file is not encrypted, so store it somewhere private.</p>
       <button class="btn ghost" id="export" type="button">Export backup</button>
       <button class="btn ghost" id="import" type="button">Restore from backup</button><input id="file" type="file" accept="application/json,.json" hidden></section>`;
-  $('#themeToggle').onchange = e => {
-    const selected = applyTheme(e.target.checked ? 'light' : 'dark');
-    localStorage.setItem('cf_theme', selected);
-    $('#themeName').textContent = selected === 'light' ? 'On' : 'Off · dark appearance active';
-  };
   $('#setpin').onclick = async () => { const p = await pinDialog(); if (p) { await setPin(p); toast('PIN saved.'); settingsView(); } };
   if (hasPin()) $('#rmpin').onclick = async () => { if (await confirmBox('Remove the PIN lock?', 'Remove')) { localStorage.removeItem(PIN_KEY); settingsView(); } };
-  if (cloudConfigured() && !cloudUser) {
-    const submitAuth = async mode => {
-      const email = $('#cloudemail').value.trim(), password = $('#cloudpass').value;
-      const status = $('#cloudstatus'); if (!email || !password) { status.textContent = 'Enter your email and password.'; return; }
-      status.textContent = mode === 'signup' ? 'Creating account…' : 'Signing in…';
-      let result;
-      try { result = mode === 'signup' ? await cloud.auth.signUp({ email, password }) : await cloud.auth.signInWithPassword({ email, password }); }
-      catch (e) { status.textContent = e.message || 'Could not connect to Supabase.'; return; }
-      if (result.error) { status.textContent = result.error.message; return; }
-      if (mode === 'signup' && !result.data.session) { status.textContent = 'Check your email to confirm the account, then sign in here.'; return; }
-      cloudUser = result.data.user;
-      let syncError = '';
-      try { await syncCloud({ quiet: true }); } catch (e) { syncError = e.message || 'Could not sync yet.'; }
-      settingsView(); if (syncError) $('#cloudstatus').textContent = `Signed in, but sync failed: ${syncError}`;
-    };
-    $('#cloudlogin').onclick = () => submitAuth('login');
-    $('#cloudsignup').onclick = () => submitAuth('signup');
-  }
-  if (cloudUser) {
-    $('#syncnow').onclick = async () => { $('#cloudstatus').textContent = 'Syncing…'; try { await syncCloud(); $('#cloudstatus').textContent = 'Synced.'; } catch (e) { $('#cloudstatus').textContent = e.message || 'Sync failed.'; } };
-    const pushButton = $('#pushon'); if (pushButton) pushButton.onclick = async () => { try { await registerPushSubscription({ ask: true }); toast('Push reminders are enabled on this device.'); } catch (e) { toast(e.message || 'Could not enable push reminders.'); } };
-    $('#signout').onclick = async () => {
-      try {
-        const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
-        if (sub) { await cloud.from('push_subscriptions').delete().eq('user_id', cloudUser.id).eq('endpoint', sub.endpoint); await sub.unsubscribe(); }
-      } catch { /* signing out must still work if push is unavailable */ }
-      await cloud.auth.signOut(); cloudUser = null; settingsView();
-    };
-  }
+  if (perm === 'default') $('#notif').onclick = async () => { await Notification.requestPermission(); settingsView(); };
   $('#savemail').onclick = () => { localStorage.setItem('cf_email', $('#mail').value.trim()); toast('Email saved.'); };
   $('#export').onclick = async () => {
-    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), reflection: { practice: practiceState(), quote: localStorage.getItem('cf_aroha_quote') } };
+    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders') };
     download(`case-flow-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data), 'application/json');
   };
   $('#import').onclick = () => $('#file').click();
@@ -904,131 +743,9 @@ async function settingsView() {
       if (d.app !== 'case-flow' || !Array.isArray(d.clients)) throw new Error('bad');
       if (!await confirmBox('Replace everything in Case Flow with this backup?', 'Replace')) return;
       for (const s of ['clients', 'notes', 'reminders']) { await DB.clear(s); for (const o of d[s] || []) await DB.put(s, o); }
-      if (d.reflection?.practice) localStorage.setItem('cf_aroha_practice', JSON.stringify(d.reflection.practice)); else localStorage.removeItem('cf_aroha_practice');
-      if (d.reflection?.quote) localStorage.setItem('cf_aroha_quote', d.reflection.quote); else localStorage.removeItem('cf_aroha_quote');
       toast('Backup restored.'); location.hash = '#/';
     } catch { toast('That file isn’t a Case Flow backup.'); }
   };
-}
-
-/* ================= AROHA-inspired daily reflection ================= */
-const AROHA_WHakatauki = [
-  { mi: 'He tangata! He tangata! He tangata!', en: 'It is people, it is people, it is people.', note: 'A reminder that people are at the heart of wellbeing.' },
-  { mi: 'Whaowhia te kete mātauranga.', en: 'Fill the basket of knowledge.', note: 'Keep learning and gathering knowledge.' },
-  { mi: 'Mā te wā.', en: 'Time will tell.', note: 'Some things become clear in their own time.' },
-  { mi: 'Kia kaha, kia māia, kia manawanui.', en: 'Be strong, be brave, be steadfast.', note: 'A call to meet difficulty with courage and persistence.' },
-  { mi: 'Ehara taku toa i te toa takitahi, engari he toa takitini.', en: 'My strength is not mine alone; it comes from many.', note: 'Recognise the people and relationships that support us.' },
-  { mi: 'Nāu te rourou, nāku te rourou, ka ora ai te iwi.', en: 'With your food basket and mine, the people will thrive.', note: 'Shared contributions help a community flourish.' },
-  { mi: 'Aroha mai, aroha atu.', en: 'Love received, love returned.', note: 'Care and kindness are reciprocal.' },
-];
-const AROHA_CENTRES = [
-  { key: 'sacral', day: 'Monday', name: 'Creativity', color: '#c9803d', gif: 'golden_meditation_loop.gif', focus: 'Feeling, connection, and making space for creative energy.' },
-  { key: 'solar', day: 'Tuesday', name: 'Agency', color: '#d3ab3f', gif: 'golden_hex_loop.gif', focus: 'Confidence, choice, and taking purposeful action.' },
-  { key: 'throat', day: 'Wednesday', name: 'Expression', color: '#3f7ea8', gif: 'blue_loop.gif', focus: 'Listening, speaking clearly, and sharing what matters.' },
-  { key: 'eye', day: 'Thursday', name: 'Third eye · Perspective', color: '#5a5aa0', gif: 'violet_loop.gif', focus: 'Reflection, insight, and seeing the wider picture.' },
-  { key: 'heart', day: 'Friday', name: 'Connection', color: '#4f8f6b', gif: 'green_heart_loop.gif', focus: 'Care, compassion, and relationships.' },
-  { key: 'root', day: 'Saturday', name: 'Foundation', color: '#b8443a', gif: 'meditation_loop.gif', focus: 'Grounding, safety, and the things that help us feel steady.' },
-  { key: 'crown', day: 'Sunday', name: 'Crown', color: '#8a5aa8', gif: 'lavender_loop.gif', focus: 'Purpose, belonging, and connection to something larger.' },
-];
-const AROHA_ASCENDING = ['root', 'sacral', 'solar', 'heart', 'throat', 'eye', 'crown'];
-function applyDailyColor() {
-  const dayName = new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(new Date());
-  const centre = AROHA_CENTRES.find(c => c.day === dayName);
-  if (!centre) return false;
-  const root = document.documentElement, changed = root.dataset.dayColor !== centre.key;
-  root.dataset.dayColor = centre.key;
-  root.style.setProperty('--day-color', centre.color);
-  root.style.setProperty('--day-gif', `url("https://qwintzbeatz.github.io/AROHA/${centre.gif}")`);
-  return changed;
-}
-applyDailyColor();
-let arohaSessionTimer = null;
-function localDayKey(date = new Date()) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
-function arohaTodayIndex() {
-  const key = 'cf_aroha_quote', today = localDayKey();
-  try {
-    const saved = JSON.parse(localStorage.getItem(key) || 'null');
-    if (saved?.date === today && Number.isInteger(saved.index)) return saved.index % AROHA_WHakatauki.length;
-  } catch { /* use date-based default */ }
-  const day = Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime() / 86400000);
-  return ((day % AROHA_WHakatauki.length) + AROHA_WHakatauki.length) % AROHA_WHakatauki.length;
-}
-function saveArohaQuote(index) { localStorage.setItem('cf_aroha_quote', JSON.stringify({ date: localDayKey(), index })); }
-function moonPhase(date = new Date()) {
-  const cycle = 29.530588853;
-  const age = ((date.getTime() - Date.UTC(2000, 0, 6, 18, 14)) / 86400000 % cycle + cycle) % cycle;
-  const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
-  const index = Math.round(age / cycle * 8) % 8;
-  return { name: names[index], age: Math.round(age), illumination: Math.round((1 - Math.cos(2 * Math.PI * age / cycle)) / 2 * 100) };
-}
-function practiceState() {
-  try { return JSON.parse(localStorage.getItem('cf_aroha_practice') || '{}') || {}; } catch { return {}; }
-}
-function streakCount(log, today = new Date()) {
-  let count = 0, cursor = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  while ((log[localDayKey(cursor)] || []).length) { count++; cursor.setDate(cursor.getDate() - 1); }
-  return count;
-}
-function stopArohaSession() {
-  clearInterval(arohaSessionTimer); arohaSessionTimer = null;
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-}
-function arohaView() {
-  const today = new Date(), idx = arohaTodayIndex(), quote = AROHA_WHakatauki[idx], moon = moonPhase(today), log = practiceState();
-  const todayKey = localDayKey(today), checked = log[todayKey] || [];
-  const weekday = (today.getDay() + 6) % 7;
-  const todayCentre = AROHA_CENTRES.find(c => c.day === new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(today));
-  app.innerHTML = `<header class="hero"><h1>Daily reflection</h1><p>A whakataukī, a moment to pause, and a simple practice for today.</p></header>
-    <section class="section card aroha-quote" aria-labelledby="aqtitle"><div class="hint">${esc(fmtD(today.getTime()))} · WHAKATAUKĪ O TE RĀ</div>
-      <h2 id="aqtitle" lang="mi">${esc(quote.mi)}</h2><p class="aroha-translation">${esc(quote.en)}</p><p>${esc(quote.note)}</p>
-      <div class="row aroha-actions"><button class="btn" id="aqnext" type="button">⟳ New whakataukī</button><button class="btn ghost" id="aqread" type="button">🔊 Read aloud</button></div>
-      <small class="hint">Whakataukī and translations can vary by iwi, context, and source. <a href="https://maoridictionary.co.nz/" target="_blank" rel="noreferrer">Te Aka Māori Dictionary</a></small></section>
-    <section class="section card"><div class="row"><div class="grow"><h2>Today’s rhythm</h2><p class="hint"><span class="day-swatch" aria-hidden="true"></span>${esc(todayCentre.day)} · ${esc(todayCentre.name)}: ${esc(todayCentre.focus)}</p></div><div class="moonbadge" aria-label="Approximate lunar phase">${'◐'}<b>${esc(moon.name)}</b><small>About ${moon.age} days into cycle · ${moon.illumination}% lit</small></div></div>
-      <p class="hint">This is a general astronomical estimate. Maramataka names and practices differ across iwi and rohe; use local knowledge for local observance.</p></section>
-    <section class="section card"><h2>Seven day pathway</h2><p class="hint">A contemporary reflection framework presented by AROHA. The centre model is a synthesis, not a universal Māori framework.</p>
-      <div class="row aroha-switch" role="group" aria-label="Pathway order"><button class="btn small ghost" data-path="up" type="button">Ascending</button><button class="btn small ghost" data-path="down" type="button">Descending</button><button class="btn small ghost active" data-path="week" type="button">This week</button></div><ol class="aroha-path" id="apath"></ol></section>
-    <section class="section card"><div class="row"><div class="grow"><h2>Practice tracker</h2><p class="hint"><b id="astreak">${streakCount(log)}</b> day streak · Tap a centre you reflected on today.</p></div></div><div class="aroha-checkins">${AROHA_CENTRES.map((c, i) => `<button class="pchip ${checked.includes(c.key) ? 'done' : ''}" data-check="${c.key}" aria-pressed="${checked.includes(c.key)}" type="button">${esc(c.day.slice(0, 3))} · ${esc(c.name)}</button>`).join('')}</div></section>
-    <section class="section card"><h2>Guided reflection</h2><p class="hint">A short, optional pause through the seven themes. Use the voice guide if it is available in your browser.</p><label class="switchrow compact"><input id="avoice" type="checkbox"><span>Guided voice</span></label><div class="row aroha-actions"><button class="btn" id="astart" type="button">◎ Start guided session</button></div>
-      <div id="asession" class="aroha-session" hidden aria-live="polite"><div class="hint" id="aphase">Ready</div><h3 id="aphasename"></h3><p id="aphasedesc"></p><div class="pbar"><i id="aprogress"></i></div><div class="row"><b id="atimer">30 seconds</b><button class="btn small ghost" id="apause" type="button">Pause</button><button class="btn small ghost" id="askip" type="button">Skip phase</button><button class="btn small danger" id="aend" type="button">End session</button></div></div></section>
-    <details class="section card aroha-full"><summary>Explore the full AROHA experience</summary><p class="hint">Loads the original interactive learning resource and needs an internet connection.</p><iframe title="Full AROHA interactive learning resource" src="https://qwintzbeatz.github.io/AROHA/" loading="lazy" allow="autoplay" referrerpolicy="strict-origin-when-cross-origin"></iframe></details>
-    <p class="hint aroha-source">The reflection tools here are inspired by <a href="https://qwintzbeatz.github.io/AROHA/" target="_blank" rel="noreferrer">AROHA — The Unified Frequency Spectrum</a>. The source resource remains available above for its wider cultural, seasonal, arts, language, and learning material.</p>`;
-
-  const showQuote = () => { const q = AROHA_WHakatauki[idx]; $('#aqtitle').textContent = q.mi; $('#aqtitle').lang = 'mi'; $('.aroha-translation').textContent = q.en; $('#aqtitle').nextElementSibling.nextElementSibling.textContent = q.note; saveArohaQuote(idx); };
-  $('#aqnext').onclick = () => { idx = (idx + 1) % AROHA_WHakatauki.length; showQuote(); };
-  $('#aqread').onclick = () => {
-    if (!('speechSynthesis' in window)) { toast('Read aloud is not supported in this browser.'); return; }
-    window.speechSynthesis.cancel(); const q = AROHA_WHakatauki[idx];
-    const mi = new SpeechSynthesisUtterance(q.mi); mi.lang = 'mi-NZ'; mi.rate = 0.82;
-    const en = new SpeechSynthesisUtterance(q.en); en.lang = 'en-NZ'; en.rate = 0.92;
-    mi.onend = () => window.speechSynthesis.speak(en); window.speechSynthesis.speak(mi);
-  };
-  let pathMode = 'week';
-  const renderPath = () => {
-    const byKey = key => AROHA_CENTRES.find(c => c.key === key);
-    let centres = pathMode === 'week' ? [...AROHA_CENTRES.slice(weekday), ...AROHA_CENTRES.slice(0, weekday)] : AROHA_ASCENDING.map(byKey);
-    if (pathMode === 'down') centres.reverse();
-    $('#apath').innerHTML = centres.map(c => `<li style="--center-color:${c.color}"><b>${esc(c.day)} · ${esc(c.name)}</b><span>${esc(c.focus)}</span></li>`).join('');
-    $$('[data-path]').forEach(b => b.classList.toggle('active', b.dataset.path === pathMode));
-  };
-  $$('[data-path]').forEach(b => b.onclick = () => { pathMode = b.dataset.path; renderPath(); }); renderPath();
-  $$('[data-check]').forEach(b => b.onclick = () => {
-    const state = practiceState(), k = localDayKey(), set = new Set(state[k] || []);
-    if (set.has(b.dataset.check)) set.delete(b.dataset.check); else set.add(b.dataset.check);
-    if (set.size) state[k] = [...set]; else delete state[k];
-    localStorage.setItem('cf_aroha_practice', JSON.stringify(state));
-    const on = set.has(b.dataset.check); b.classList.toggle('done', on); b.setAttribute('aria-pressed', String(on)); $('#astreak').textContent = streakCount(state);
-  });
-  let phase = 0, remaining = 30, paused = false;
-  const sessionCentres = AROHA_ASCENDING.map(key => AROHA_CENTRES.find(c => c.key === key));
-  const speak = () => { if (!$('#avoice').checked || !('speechSynthesis' in window)) return; window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(`${sessionCentres[phase].name}. ${sessionCentres[phase].focus}`); u.lang = 'en-NZ'; window.speechSynthesis.speak(u); };
-  const paintPhase = () => { $('#aphase').textContent = `Phase ${phase + 1} of ${sessionCentres.length}`; $('#aphasename').textContent = sessionCentres[phase].name; $('#aphasedesc').textContent = sessionCentres[phase].focus; $('#atimer').textContent = `${remaining} seconds`; $('#aprogress').style.width = `${(30 - remaining) / 30 * 100}%`; };
-  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
-  $('#astart').onclick = () => { stopArohaSession(); phase = 0; remaining = 30; paused = false; $('#asession').hidden = false; $('#apause').textContent = 'Pause'; paintPhase(); speak(); arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000); };
-  $('#apause').onclick = () => { paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause'; if (paused && 'speechSynthesis' in window) window.speechSynthesis.pause(); else if ('speechSynthesis' in window) window.speechSynthesis.resume(); };
-  $('#askip').onclick = nextPhase;
-  $('#aend').onclick = () => { stopArohaSession(); $('#asession').hidden = true; };
 }
 
 /* ================= Router ================= */
@@ -1039,18 +756,15 @@ const routes = [
   [/^#\/client\/(\d+)\/edit$/, m => clientForm(+m[1])],
   [/^#\/note\/(\d+)\/(new|\d+)$/, m => noteForm(+m[1], m[2] === 'new' ? null : +m[2])],
   [/^#\/reminders$/, () => remindersView()],
-  [/^#\/aroha$/, () => arohaView()],
   [/^#\/settings$/, () => settingsView()],
 ];
 async function route() {
   if (locked) return;
   if (leaveNote) { const f = leaveNote; leaveNote = null; await f(); }
-  applyDailyColor();
-  if (!location.hash.startsWith('#/aroha')) stopArohaSession();
   stopDictation();
   const h = location.hash || '#/';
   for (const [re, fn] of routes) { const m = h.match(re); if (m) { await fn(m); break; } }
-  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : h.startsWith('#/aroha') ? 'aroha' : 'clients';
+  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : 'clients';
   $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
   app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter');
   window.scrollTo(0, 0);
@@ -1058,7 +772,6 @@ async function route() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
-  applyDailyColor();
   if (hasPin() && !locked && Date.now() - hiddenAt > 60000) lock();
   else if (!locked) checkReminders();
 });
@@ -1068,10 +781,6 @@ window.addEventListener('hashchange', route);
   try { await dbReady; } catch { app.innerHTML = '<p class="empty">Case Flow can’t store data in this browser. Turn off private browsing and try again.</p>'; return; }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
-  await initCloud().catch(() => {});
   if (hasPin()) lock(); else { route(); checkReminders(); }
   setInterval(checkReminders, 15000);
-  setInterval(() => {
-    if (applyDailyColor() && location.hash === '#/aroha' && !locked) arohaView();
-  }, 60000);
 })();
