@@ -860,6 +860,19 @@ async function settingsView() {
       <label class="switchrow compact"><input id="beats-toggle" type="checkbox" role="switch" aria-label="Enable beats" ${beats.enabled ? 'checked' : ''}><span>Enable your beats</span></label>
       <select id="beats-select" style="margin-top:.6rem;padding:.4rem;border-radius:6px">${beats.list.map(b => `<option value="${b.id}" ${beats.current === b.id ? 'selected' : ''}>${b.name}</option>`).join('')}</select>
       <input type="range" id="beats-volume" min="0" max="1" step="0.1" value="${localStorage.getItem('cf_beats_volume') || '0.5'}" style="margin-top:.6rem;width:100%"></section>`;
+    <section class="section card"><h2 style="margin-top:0">Healing sounds</h2>
+      <p class="hint">Soft ambient sounds for reflection and note-taking. Works best with headphones.</p>
+      <label for="healing-toggle" style="margin-top:.6rem"><input id="healing-toggle" type="checkbox" role="switch" aria-label="Healing sounds" ${healingSounds.enabled ? 'checked' : ''}><span>Enable healing sounds</span></label>
+      <select id="healing-select" style="margin-top:.6rem;padding:.4rem;border-radius:6px">
+        <option value="none" ${healingSounds.current === 'none' ? 'selected' : ''}>None</option>
+        <option value="rain" ${healingSounds.current === 'rain' ? 'selected' : ''}>Rain</option>
+        <option value="ocean" ${healingSounds.current === 'ocean' ? 'selected' : ''}>Ocean waves</option>
+        <option value="forest" ${healingSounds.current === 'forest' ? 'selected' : ''}>Forest</option>
+        <option value="singingBowl" ${healingSounds.current === 'singingBowl' ? 'selected' : ''}>Tibetan singing bowl</option>
+        <option value="drone" ${healingSounds.current === 'drone' ? 'selected' : ''}>Deep drone</option>
+      </select>
+      <input type="range" id="healing-volume" min="0" max="1" step="0.1" value="${localStorage.getItem('cf_healing_volume') || '0.5'}" style="margin-top:.6rem;width:100%">
+    </section>
   $('#themeToggle').onchange = e => {
     const selected = applyTheme(e.target.checked ? 'light' : 'dark');
     localStorage.setItem('cf_theme', selected);
@@ -918,6 +931,9 @@ async function settingsView() {
   $('#beats-select').onchange = e => { beats.set(e.target.value); };
   $('#beats-volume').oninput = e => { beats.setVolume(Number(e.target.value)); };
 }
+  $('#healing-toggle').onchange = e => { healingSounds.enabled = e.target.checked; localStorage.setItem('cf_healing_sounds', e.target.checked ? '1' : '0'); if (e.target.checked && healingSounds.current !== 'none') healingSounds.play(healingSounds.current); else healingSounds.stop(); };
+  $('#healing-select').onchange = e => { healingSounds.set(e.target.value); };
+  $('#healing-volume').oninput = e => { healingSounds.setVolume(Number(e.target.value)); };
 
 /* ================= AROHA-inspired daily reflection ================= */
 const AROHA_WHakatauki = [
@@ -1012,11 +1028,26 @@ const beats = {
   setVolume(v) { if (this.audio) this.audio.volume = v; localStorage.setItem('cf_beats_volume', v); }
 };
 
-function stopArohaSession() {
-  clearInterval(arohaSessionTimer); arohaSessionTimer = null;
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-  beats.stop();
-}
+/* ================= Healing sounds ================= */
+const healingSounds = {
+  enabled: localStorage.getItem('cf_healing_sounds') === '1',
+  current: localStorage.getItem('cf_healing_sound') || 'none',
+  audio: null,
+  sounds: {
+    none: null,
+    rain: 'sounds/rain.mp3',
+    ocean: 'sounds/ocean.mp3',
+    forest: 'sounds/forest.mp3',
+    singingBowl: 'sounds/singing-bowl.mp3',
+    drone: 'sounds/drone.mp3'
+  },
+  init() { if (this.enabled && this.current !== 'none') this.play(this.current); },
+  play(sound) { this.stop(); const src = this.sounds[sound]; if (!sound || !src) return; this.audio = new Audio(src); this.audio.loop = true; this.audio.volume = 0.5; this.audio.play().catch(() => {}); },
+  stop() { if (this.audio) { this.audio.pause(); this.audio.src = ''; this.audio = null; } },
+  toggle() { this.enabled = !this.enabled; localStorage.setItem('cf_healing_sounds', this.enabled ? '1' : '0'); if (this.enabled && this.current !== 'none') this.play(this.current); else this.stop(); },
+  set(sound) { this.current = sound; localStorage.setItem('cf_healing_sound', sound); if (this.enabled) this.play(sound); },
+  setVolume(v) { if (this.audio) this.audio.volume = v; }
+};
 function arohaView() {
   const today = new Date(), idx = arohaTodayIndex(), quote = AROHA_WHakatauki[idx], moon = moonPhase(today), log = practiceState();
   const todayKey = localDayKey(today), checked = log[todayKey] || [];
@@ -1066,11 +1097,12 @@ function arohaView() {
   const sessionCentres = AROHA_ASCENDING.map(key => AROHA_CENTRES.find(c => c.key === key));
   const speak = () => { if (!$('#avoice').checked || !('speechSynthesis' in window)) return; window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(`${sessionCentres[phase].name}. ${sessionCentres[phase].focus}`); u.lang = 'en-NZ'; window.speechSynthesis.speak(u); };
   const paintPhase = () => { $('#aphase').textContent = `Phase ${phase + 1} of ${sessionCentres.length}`; $('#aphasename').textContent = sessionCentres[phase].name; $('#aphasedesc').textContent = sessionCentres[phase].focus; $('#atimer').textContent = `${remaining} seconds`; $('#aprogress').style.width = `${(30 - remaining) / 30 * 100}%`; };
-  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
+  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); healingSounds.stop(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
   $('#astart').onclick = () => { if (beats.enabled && beats.current !== 'none') beats.play(beats.current); stopArohaSession(); phase = 0; remaining = 30; paused = false; $('#asession').hidden = false; $('#apause').textContent = 'Pause'; paintPhase(); speak(); arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000); };
   $('#apause').onclick = () => { paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause'; if (paused && 'speechSynthesis' in window) window.speechSynthesis.pause(); else if ('speechSynthesis' in window) window.speechSynthesis.resume(); };
   $('#askip').onclick = nextPhase;
   $('#aend').onclick = () => { stopArohaSession(); $('#asession').hidden = true; };
+healingSounds.stop();
 }
 
 /* ================= Router ================= */
