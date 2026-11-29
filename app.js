@@ -6,6 +6,14 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
+function applyTheme(theme = localStorage.getItem('cf_theme') || 'dark') {
+  const selected = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = selected;
+  document.documentElement.style.colorScheme = selected;
+  const meta = $('meta[name="theme-color"]'); if (meta) meta.content = selected === 'light' ? '#f3efe5' : '#08090f';
+  return selected;
+}
+applyTheme();
 
 const HEAD_FIELDS = [
   ['present', 'Present', 'Who was there'],
@@ -39,15 +47,29 @@ const appendText = (a, b) => {
   if (!a.trim()) return b;
   return a.endsWith('\n') ? a + b : a.replace(/\s+$/, '') + ' ' + b;
 };
+const splitNames = str => { const out = []; for (const x of String(str || '').split(',').map(v => v.trim()).filter(Boolean)) if (!out.some(o => o.toLowerCase() === x.toLowerCase())) out.push(x); return out; };
 const toDateInput = ms => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 const fmtD = ms => new Date(ms).toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
 /** Adds dictated text. In bullet boxes, saying "next point" starts a new line. */
 function addSpoken(ta, text) {
   const t = (text || '').trim(); if (!t) return;
   const notify = () => ta.dispatchEvent(new Event('input', { bubbles: true }));
-  if (ta.tagName !== 'TEXTAREA') { ta.value = appendText(ta.value, t); notify(); return; }
-  const parts = t.split(/\b(?:next point|new bullet|next bullet)\b[,.]?\s*/i).map(x => x.trim());
-  ta.value = parts.reduce((acc, p, i) => i === 0 ? (p ? appendText(acc, p) : acc) : acc.replace(/\s+$/, '') + '\n' + p, ta.value);
+  const polish = localStorage.getItem('cf_polish') !== '0';
+  if (ta.tagName !== 'TEXTAREA') {
+    ta.value = ta.value.trim() ? appendText(ta.value, t) : (polish ? professionalise(t) : t.charAt(0).toUpperCase() + t.slice(1));
+    notify(); return;
+  }
+  // every pause in your speech becomes its own bullet
+  for (const part of t.split(BULLET_RE)) {
+    for (const sent of part.replace(/([.!?])\s+/g, '$1\u0001').split('\u0001')) {
+      for (let p of breakLong(sent.trim())) {
+        p = p.replace(/\b(?:um+|uh+|erm)\b[,]?\s*/gi, '').replace(/^[,;:\s]+|[.!?,;:\s]+$/g, '').trim();
+        if (p.length < 2) continue;
+        p = polish ? professionalise(p) : p.charAt(0).toUpperCase() + p.slice(1);
+        ta.value = ta.value.trim() ? ta.value.replace(/\s+$/, '') + '\n' + p : p;
+      }
+    }
+  }
   notify();
 }
 
@@ -57,9 +79,15 @@ const ICON_TRASH = '<svg width="22" height="22" viewBox="0 0 24 24" fill="curren
 const micBtn = (target, label) => `<button type="button" class="mic" data-for="${target}" aria-label="${esc(label)}">${ICON_MIC}</button>`;
 
 let toastTimer;
-function toast(msg) {
-  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 4000);
+function toast(msg, action) {
+  const t = $('#toast'); t.textContent = msg; t.style.pointerEvents = '';
+  if (action) {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = action.label;
+    b.onclick = () => { action.fn(); t.classList.remove('show'); };
+    t.append(' ', b); t.style.pointerEvents = 'auto';
+  }
+  t.classList.add('show'); clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), action ? 9000 : 4000);
 }
 
 /* ================= Storage (IndexedDB, on this device only) ================= */
@@ -80,15 +108,127 @@ const wrap = rq => new Promise((res, rej) => { rq.onsuccess = () => res(rq.resul
 const DB = {
   all: n => wrap(st(n).getAll()),
   get: (n, id) => wrap(st(n).get(id)),
-  put: (n, o) => wrap(st(n, 'readwrite').put(o)),
-  del: (n, id) => wrap(st(n, 'readwrite').delete(id)),
+  put: (n, o) => {
+    const rec = { ...o, syncId: o.syncId || crypto.randomUUID(), _syncUpdatedAt: cloudApplying ? (o._syncUpdatedAt || Date.now()) : Date.now() };
+    return wrap(st(n, 'readwrite').put(rec)).then(id => { scheduleCloudSync(); return id; });
+  },
+  del: async (n, id) => {
+    const rec = await wrap(st(n).get(id));
+    if (rec?.syncId) {
+      const deleted = JSON.parse(localStorage.getItem('cf_cloud_deleted') || '{}');
+      deleted[`${n}:${rec.syncId}`] = Date.now(); localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted));
+    }
+    await wrap(st(n, 'readwrite').delete(id)); scheduleCloudSync();
+  },
   clear: n => wrap(st(n, 'readwrite').clear()),
   notesFor: id => wrap(st('notes').index('clientId').getAll(id)),
 };
 
+/* ================= Optional Supabase cloud sync ================= */
+const CLOUD_TABLES = ['clients', 'notes', 'reminders'];
+let cloud = null, cloudUser = null, cloudSyncing = null, cloudTimer = null, cloudApplying = false;
+const cloudConfigured = () => !!(window.CASEFLOW_SUPABASE?.url && window.CASEFLOW_SUPABASE?.anonKey && window.supabase?.createClient);
+function scheduleCloudSync() {
+  if (!cloudUser || cloudApplying || !navigator.onLine) return;
+  clearTimeout(cloudTimer); cloudTimer = setTimeout(() => syncCloud({ quiet: true }).catch(() => {}), 1800);
+}
+function mergeRecords(a, b) {
+  const out = new Map();
+  for (const item of [...(a || []), ...(b || [])]) {
+    if (!item?.syncId) continue;
+    const prev = out.get(item.syncId);
+    if (!prev || Number(item._syncUpdatedAt || 0) >= Number(prev._syncUpdatedAt || 0)) out.set(item.syncId, item);
+  }
+  return [...out.values()];
+}
+async function syncCloud({ quiet = false } = {}) {
+  if (!cloud || !cloudUser || !navigator.onLine) { if (!quiet) toast('Sign in and connect to the internet to sync.'); return false; }
+  if (cloudSyncing) return cloudSyncing;
+  cloudSyncing = (async () => {
+    cloudApplying = true;
+    try {
+      const local = {};
+      for (const table of CLOUD_TABLES) {
+        local[table] = await DB.all(table);
+        for (const rec of local[table]) {
+          if (!rec.syncId || !rec._syncUpdatedAt) {
+            rec.syncId ||= crypto.randomUUID(); rec._syncUpdatedAt ||= Date.now();
+            await wrap(st(table, 'readwrite').put(rec));
+          }
+        }
+      }
+      const clientsByLocalId = new Map(local.clients.map(c => [String(c.id), c.syncId]));
+      for (const table of ['notes', 'reminders']) for (const rec of local[table]) {
+        const clientSyncId = clientsByLocalId.get(String(rec.clientId));
+        if (clientSyncId) rec.clientSyncId = clientSyncId;
+      }
+      const deletedLocal = JSON.parse(localStorage.getItem('cf_cloud_deleted') || '{}');
+      const { data: remoteRow, error: readError } = await cloud.from('caseflow_cloud').select('payload').eq('user_id', cloudUser.id).maybeSingle();
+      if (readError) throw readError;
+      const remote = remoteRow?.payload || {};
+      const deleted = { ...(remote.deleted || {}) };
+      for (const [key, time] of Object.entries(deletedLocal)) deleted[key] = Math.max(Number(deleted[key] || 0), Number(time));
+      const records = {};
+      for (const table of CLOUD_TABLES) {
+        records[table] = mergeRecords(remote.records?.[table], local[table]).filter(rec => Number(deleted[`${table}:${rec.syncId}`] || 0) < Number(rec._syncUpdatedAt || 0));
+      }
+
+      const oldBySyncId = {};
+      for (const table of CLOUD_TABLES) oldBySyncId[table] = new Map(local[table].filter(x => x.syncId).map(x => [x.syncId, x]));
+      for (const table of CLOUD_TABLES) await DB.clear(table);
+      const clientIdBySyncId = new Map();
+      for (const c of records.clients) {
+        const old = oldBySyncId.clients.get(c.syncId);
+        const { id: remoteId, ...clientData } = c;
+        const id = await DB.put('clients', { ...clientData, ...(old ? { id: old.id } : {}) });
+        clientIdBySyncId.set(c.syncId, id);
+      }
+      for (const table of ['notes', 'reminders']) for (const rec of records[table]) {
+        const old = oldBySyncId[table].get(rec.syncId);
+        const { id: remoteId, ...recordData } = rec;
+        const clientId = rec.clientSyncId ? clientIdBySyncId.get(rec.clientSyncId) : rec.clientId;
+        await DB.put(table, { ...recordData, ...(old ? { id: old.id } : {}), ...(clientId == null ? {} : { clientId }) });
+      }
+      const payload = { version: 1, records, deleted, syncedAt: new Date().toISOString() };
+      const { error: writeError } = await cloud.from('caseflow_cloud').upsert({ user_id: cloudUser.id, payload, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+      if (writeError) throw writeError;
+      localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted));
+      if (!quiet) toast('Your notes and reminders are synced.');
+      return true;
+    } finally { cloudApplying = false; cloudSyncing = null; }
+  })();
+  return cloudSyncing;
+}
+function decodeVapidKey(value) {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(padded + '='.repeat((4 - padded.length % 4) % 4)), c => c.charCodeAt(0));
+}
+async function registerPushSubscription({ ask = false } = {}) {
+  const publicKey = window.CASEFLOW_SUPABASE?.vapidPublicKey;
+  if (!cloud || !cloudUser) throw new Error('Sign in before enabling push reminders.');
+  if (!publicKey) throw new Error('Push setup is incomplete. Add the VAPID public key first.');
+  if (!('PushManager' in window) || !('serviceWorker' in navigator) || !('Notification' in window)) throw new Error('This browser does not support push reminders. On iPhone, add Case Flow to the Home Screen.');
+  let permission = Notification.permission;
+  if (permission === 'default' && ask) permission = await Notification.requestPermission();
+  if (permission !== 'granted') throw new Error(permission === 'denied' ? 'Notifications are blocked in this browser’s site settings.' : 'Allow notifications to enable push reminders.');
+  const reg = await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeVapidKey(publicKey) });
+  const j = sub.toJSON();
+  const { error } = await cloud.from('push_subscriptions').upsert({ user_id: cloudUser.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, updated_at: new Date().toISOString() }, { onConflict: 'endpoint' });
+  if (error) throw error;
+}
+async function initCloud() {
+  if (!cloudConfigured()) return;
+  cloud = window.supabase.createClient(window.CASEFLOW_SUPABASE.url, window.CASEFLOW_SUPABASE.anonKey, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+  const { data } = await cloud.auth.getSession(); cloudUser = data.session?.user || null;
+  cloud.auth.onAuthStateChange((_event, session) => { cloudUser = session?.user || null; if (cloudUser) syncCloud({ quiet: true }).catch(() => {}); });
+  if (cloudUser && navigator.onLine) await syncCloud({ quiet: true }).catch(() => {});
+}
+window.addEventListener('online', () => scheduleCloudSync());
+
 /* ================= Dialogs ================= */
-function openDialog(html) {
-  const d = $('#dlg'); d.innerHTML = html; d.returnValue = ''; d.showModal(); return d;
+function openDialog(html, cls = '') {
+  const d = $('#dlg'); d.className = cls; d.innerHTML = html; d.returnValue = ''; d.showModal(); return d;
 }
 function confirmBox(msg, okLabel = 'Delete') {
   return new Promise(res => {
@@ -106,7 +246,7 @@ function setStatus(msg) {
 }
 function stopDictation() {
   if (!live) return;
-  const l = live; live = null; clearTimeout(l.startTimer); l.btn.classList.remove('on'); setStatus('');
+  const l = live; live = null; clearTimeout(l.startTimer); clearInterval(l.silenceTimer); l.btn.classList.remove('on'); setStatus('');
   try { l.rec && (l.rec.abort ? l.rec.abort() : l.rec.stop()); } catch { /* ignore */ }
 }
 function dictationHelp() {
@@ -117,31 +257,45 @@ function dictationHelp() {
   if (/Firefox/.test(ua)) return 'Firefox doesn’t support voice dictation. Use Chrome, or the microphone on your keyboard.';
   return 'This browser can’t do voice dictation here. Use Chrome, or the microphone on your keyboard.';
 }
+let SILENCE_MS = 60000;   // stop after this long with no speech at all
 function toggleDictation(btn, ta) {
   if (live && live.btn === btn) { stopDictation(); return; }
   stopDictation();
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { toast(dictationHelp()); return; }
-  const l = { btn, rec: null, silent: 0 }; live = l;
+  const l = { btn, rec: null, started: false, quickFails: 0, lastActivity: Date.now() }; live = l;
   btn.classList.add('on'); setStatus('Starting microphone…');
+  const cont = msg => toast(msg, { label: 'Continue', fn: () => toggleDictation(btn, ta) });
+  l.silenceTimer = setInterval(() => {
+    if (live === l && Date.now() - l.lastActivity > SILENCE_MS) { stopDictation(); cont('Stopped after a minute of silence.'); }
+  }, 2000);
   const run = () => {
     if (live !== l) return;
-    const rec = new SR(); l.rec = rec; let heard = false;
+    const rec = new SR(); l.rec = rec;
+    let startedAt = Date.now(), gotAny = false, next = 0, committed = '';
+    rec.lang = 'en-NZ'; rec.continuous = true; rec.interimResults = true;
     clearTimeout(l.startTimer);
-    l.startTimer = setTimeout(() => {
-      if (live === l && !l.started) { toast('The microphone didn’t start. Check the site’s microphone permission and that you’re online, or use the microphone on your keyboard.'); stopDictation(); }
+    if (!l.started) l.startTimer = setTimeout(() => {
+      if (live === l && !l.started) { stopDictation(); toast('The microphone didn’t start. Check the site’s microphone permission and that you’re online, or use the microphone on your keyboard.'); }
     }, 6000);
-    rec.lang = 'en-NZ'; rec.continuous = false; rec.interimResults = true; rec.maxAlternatives = 1;
     rec.onstart = () => { l.started = true; clearTimeout(l.startTimer); setStatus('Listening… tap the red mic to stop'); };
     rec.onresult = e => {
-      let fin = '', interim = '';
+      gotAny = true; l.lastActivity = Date.now(); l.quickFails = 0;
+      let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) fin += t; else interim += t;
+        if (e.results[i].isFinal) {
+          if (i < next) continue;                       // already added (some phones repeat results)
+          next = i + 1;
+          let piece = t.trim();
+          if (committed && piece.startsWith(committed)) piece = piece.slice(committed.length).trim();   // phone sent the whole sentence again
+          if (piece) { addSpoken(ta, piece); committed = t.trim(); }
+          setStatus('Listening… tap the red mic to stop');
+        } else interim += t;
       }
-      if (interim) setStatus('Hearing: ' + interim);
-      if (fin.trim()) { heard = true; addSpoken(ta, fin); setStatus('Listening… tap the red mic to stop'); }
+      if (interim) setStatus('Hearing: ' + interim.trim());
     };
+    rec.onspeechstart = () => { l.lastActivity = Date.now(); };
     rec.onerror = e => {
       const msgs = {
         'not-allowed': 'The microphone is blocked. Allow it in your browser’s site settings, then try again.',
@@ -151,38 +305,73 @@ function toggleDictation(btn, ta) {
         'language-not-supported': 'This language isn’t supported for dictation on this phone.',
       };
       if (e.error === 'no-speech' || e.error === 'aborted') return;
-      toast(msgs[e.error] || 'Dictation stopped (' + e.error + ').'); stopDictation();
+      stopDictation(); toast(msgs[e.error] || 'Dictation stopped (' + e.error + ').');
     };
     rec.onend = () => {
       if (live !== l) return;
-      if (heard) l.silent = 0;
-      else if (++l.silent >= 2) { toast('I didn’t hear anything. Tap the mic and try again.'); stopDictation(); return; }
-      setTimeout(run, 250);
+      // The phone ended the session on its own (it does this after a pause). Start straight away again.
+      if (!gotAny && Date.now() - startedAt < 1500) l.quickFails++; else l.quickFails = 0;
+      if (l.quickFails >= 3) { stopDictation(); cont('The microphone stopped.'); return; }
+      setTimeout(run, 200);
     };
-    try { rec.start(); } catch { toast('Couldn’t start the microphone. Tap it again.'); stopDictation(); }
+    try { rec.start(); } catch { stopDictation(); cont('Couldn’t restart the microphone.'); }
   };
   run();
 }
 
-/** Say each heading followed by "colon". Say "next point" for a new bullet. Text before the first heading goes under General. */
-function parseHeadings(text) {
-  const clean = text.replace(/\bslash\b/gi, '/').replace(/\b(?:next point|new bullet|next bullet)\b[,.]?\s*/gi, '\n').replace(/\bcolon\b/gi, ':').trim();
-  const re = /(present|purpose|child sighted|general|attachment\s*\/?\s*parenting|safety\s*\/?\s*wellbeing|c\.?\s?f\.?\s?p\.?|services|plan)\s*:/gi;
-  const map = { present: 'present', purpose: 'purpose', childsighted: 'childSighted', general: 'general', attachmentparenting: 'attachmentParenting', safetywellbeing: 'safetyWellbeing', cfp: 'cfp', services: 'services', plan: 'plan' };
-  const ms = [...clean.matchAll(re)];
-  if (!ms.length) return { general: clean };
-  const out = {};
-  const add = (k, v) => { v = v.trim(); if (v) out[k] = out[k] ? out[k] + '\n' + v : v; };
-  add('general', clean.slice(0, ms[0].index));
-  ms.forEach((m, i) => {
-    const start = m.index + m[0].length;
-    const end = i + 1 < ms.length ? ms[i + 1].index : clean.length;
-    const key = map[m[1].toLowerCase().replace(/[\s./]/g, '')];
-    let v = clean.slice(start, end);
-    if (['present', 'purpose', 'childSighted'].includes(key)) v = v.replace(/\s*\n\s*/g, ' ');
-    add(key, v);
-  });
-  return out;
+/* ================= Helpers for splitting dictation into bullets ================= */
+const BULLET_RE = /\b(?:bullet point|next point|new bullet|next bullet)\b[,.]?\s*/gi;
+function breakLong(seg) {
+  const words = seg.split(/\s+/);
+  if (words.length <= 28) return [seg];
+  const mid = words.length / 2; let best = -1, bd = 1e9;
+  for (let i = 4; i < words.length - 4; i++) {
+    const w = words[i].toLowerCase().replace(/[^a-z]/g, '');
+    if (['and', 'then', 'but', 'also', 'while', 'because'].includes(w) || /,$/.test(words[i - 1])) { const d = Math.abs(i - mid); if (d < bd) { bd = d; best = i; } }
+  }
+  if (best < 0) best = Math.floor(mid);
+  const tidy = x => x.replace(/[,;]+$/, '').trim();
+  return [...breakLong(tidy(words.slice(0, best).join(' '))), ...breakLong(words.slice(best).join(' ').replace(/^(and|then|but|also)\s+/i, ''))];
+}
+
+/* ================= Professional wording (rule-based, on this phone) ================= */
+const POLISH_RULES = [
+  [/\b(?:um+|uh+|erm|you know|kind of|sort of|kinda|sorta|basically|literally|pretty much|really)\b[,]?\s*/gi, ''],
+  [/\bgonna\b/gi, 'going to'], [/\bwanna\b/gi, 'want to'], [/\bgotta\b/gi, 'have to'],
+  [/\b(?:yeah|yep|yup)\b/gi, 'yes'], [/\bnah\b/gi, 'no'], [/\bkids\b/gi, 'children'], [/\bkid\b/gi, 'child'],
+  [/\bcan['’]t\b/gi, 'cannot'], [/\bwon['’]t\b/gi, 'will not'], [/\bdon['’]t\b/gi, 'do not'], [/\bdoesn['’]t\b/gi, 'does not'],
+  [/\bdidn['’]t\b/gi, 'did not'], [/\bisn['’]t\b/gi, 'is not'], [/\baren['’]t\b/gi, 'are not'], [/\bwasn['’]t\b/gi, 'was not'],
+  [/\bweren['’]t\b/gi, 'were not'], [/\bhasn['’]t\b/gi, 'has not'], [/\bhaven['’]t\b/gi, 'have not'], [/\bhadn['’]t\b/gi, 'had not'],
+  [/\bcouldn['’]t\b/gi, 'could not'], [/\bwouldn['’]t\b/gi, 'would not'], [/\bshouldn['’]t\b/gi, 'should not'],
+  [/\b(he|she)['’]s (?!got\b|been\b|had\b|gone\b|done\b)/gi, '$1 is '], [/\bit['’]s\b/gi, 'it is'], [/\bthat['’]s\b/gi, 'that is'], [/\bthere['’]s\b/gi, 'there is'],
+  [/\b(we|they|you)['’]re\b/gi, '$1 are'], [/\b(we|they|you)['’]ve\b/gi, '$1 have'], [/\b(we|they|you|he|she)['’]ll\b/gi, '$1 will'],
+  [/\bi['’]m\b/gi, 'I am'], [/\bi['’]ve\b/gi, 'I have'], [/\bi['’]ll\b/gi, 'I will'], [/\bi['’]d\b/gi, 'I would'],
+  [/(^|[^A-Za-z’'])i(?=[^A-Za-z’']|$)/g, '$1I'],
+  // first person becomes SW
+  [/\bI saw (?=(?:the |a |their |her |his )?(?:child|children|tamariki|baby|pepi|pēpi|infant|toddler|boy|girl)\b)/g, 'SW sighted '],
+  [/\bI (?:could see|saw|observed|noticed) /g, 'SW observed '],
+  [/\bI (?:talked|chatted) (?:about|with|to) /g, 'SW spoke with '],
+  [/\bI (?:think|feel) (?:that )?/g, 'SW’s impression is that '],
+  [/\bI felt (?:that )?/g, 'SW formed the impression that '],
+  [/\bI am\b/g, 'SW is'], [/\bI have\b/g, 'SW has'], [/\bI would\b/g, 'SW would'], [/\bI will\b/g, 'SW will'],
+  [/\bI\b/g, 'SW'], [/\b(with|to|told|asked|for|gave|showed) me\b/g, '$1 SW'], [/\bmy\b/g, 'SW’s'],
+  // reported speech and observations
+  [/\btold SW (?:that )?/g, 'advised SW that '],
+  [/\b(?:said|says|mentioned|stated) that\b/gi, 'reported that'],
+  [/\b(?:said|says|mentioned|stated)\s+(?!to\b|that\b|yes\b|no\b|hello\b|hi\b|thanks\b|thank\b)/gi, 'reported that '],
+  [/\b(?:looked|looks|seemed|seems)\s+(?=(?:well|happy|healthy|content|settled|tired|upset|calm|unwell|clean|comfortable|sad|anxious|relaxed|distressed|engaged|good|fine|ok|okay)\b)/gi, 'appeared '],
+  [/\blooked like\b/gi, 'appeared to be'], [/\btalked about\b/gi, 'discussed'], [/\ba bit\b/gi, 'somewhat'],
+  // names, acronyms, te reo
+  [/\bwhanau ora\b/gi, 'Whānau Ora'], [/\bwhanau\b/gi, 'whānau'], [/\bmaori\b/gi, 'Māori'], [/\bpepi\b/gi, 'pēpi'], [/\bkorero\b/gi, 'kōrero'],
+  [/\bkainga ora\b/gi, 'Kāinga Ora'], [/\boranga tamariki\b/gi, 'Oranga Tamariki'], [/\bfamily start\b/gi, 'Family Start'], [/\bplunket\b/gi, 'Plunket'],
+  [/\bwinz\b/gi, 'WINZ'], [/\bmsd\b/gi, 'MSD'], [/\bece\b/gi, 'ECE'], [/\bgp\b/gi, 'GP'], [/\bfv\b/gi, 'FV'], [/\bcfp\b/gi, 'CFP'], [/\bacc\b/g, 'ACC'],
+  [/\bSW SW\b/g, 'SW'], [/\s{2,}/g, ' '], [/\s+([,.;])/g, '$1'],
+];
+function professionalise(text) {
+  let t = String(text);
+  for (const [re, rep] of POLISH_RULES) t = t.replace(re, rep);
+  t = t.trim().replace(/^[,;\s]+/, '');
+  return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
 /* ================= PIN lock (screen lock, not encryption) ================= */
@@ -202,6 +391,7 @@ async function checkPin(pin) {
   return !!s && (await hashPin(pin, s.salt)) === s.hash;
 }
 function lock() {
+  if (leaveNote) { const f = leaveNote; leaveNote = null; f(); }
   locked = true; stopDictation(); document.body.classList.add('locked');
   app.innerHTML = `<form class="lock" id="lockf"><h1>Case Flow</h1><p class="muted">Enter your PIN to continue.</p>
     <input id="pin" type="password" inputmode="numeric" autocomplete="off" aria-label="PIN"><p class="err" id="lerr"></p>
@@ -300,8 +490,7 @@ function reminderDialog(clientId, defaultTitle) {
       const time = new Date($('#rd').value).getTime(), repeat = $('#rr').checked;
       if (!$('#rt').value.trim() || isNaN(time)) { e.preventDefault(); $('#rerr').textContent = 'Add a title and a time.'; return; }
       if (!repeat && time <= Date.now()) { e.preventDefault(); $('#rerr').textContent = 'Pick a time in the future.'; return; }
-      d.dataset.rec = JSON.stringify({ title: $('#rt').value.trim(), time, clientId, repeatDaily: repeat, done: false });
-      if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+      d.dataset.rec = JSON.stringify({ title: $('#rt').value.trim(), time, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', clientId, repeatDaily: repeat, done: false });
     });
     d.onclose = async () => {
       if (d.returnValue !== 'ok' || !d.dataset.rec) return res(false);
@@ -402,11 +591,12 @@ async function clientForm(id) {
       <div><label for="name">Name</label><input id="name" type="text" required autocomplete="off" value="${esc(c?.name)}"></div>
       <div><label for="cn">Cultural name or iwi (optional)</label><input id="cn" type="text" autocomplete="off" value="${esc(c?.culturalName)}"></div>
       <div><label for="pr">Pronouns (optional)</label><input id="pr" type="text" autocomplete="off" value="${esc(c?.pronouns)}"></div>
+      <div><label for="up">Usually present (fills each new note)</label><input id="up" type="text" autocomplete="off" placeholder="SW, Mum, Nana" value="${esc((c?.usualPresent ?? ['SW']).join(', '))}"></div>
       <div><label for="nt">Background notes</label><textarea id="nt" rows="4" style="padding-right:.8rem">${esc(c?.notes)}</textarea></div>
       <button class="btn" type="submit">Save client</button></form>`;
   $('#cf').onsubmit = async e => {
     e.preventDefault();
-    const rec = { ...(c || {}), name: $('#name').value.trim(), culturalName: $('#cn').value.trim(), pronouns: $('#pr').value.trim(), notes: $('#nt').value.trim() };
+    const rec = { ...(c || {}), name: $('#name').value.trim(), culturalName: $('#cn').value.trim(), pronouns: $('#pr').value.trim(), notes: $('#nt').value.trim(), usualPresent: splitNames($('#up').value) };
     const newId = await DB.put('clients', rec);
     location.hash = `#/client/${c ? id : newId}`;
   };
@@ -434,125 +624,276 @@ async function clientView(id) {
   $$('[data-rem]').forEach(b => b.onclick = async () => { await DB.del('reminders', +b.dataset.rem); clientView(id); });
 }
 
+let leaveNote = null;
+const STEP_PROMPTS = {
+  present: 'Who was there?', purpose: 'Why were you visiting?', childSighted: 'Did you see the child?',
+  general: 'What happened during the visit?', attachmentParenting: 'How are the caregiver and child together?',
+  safetyWellbeing: 'How are the child’s safety and wellbeing?', cfp: 'Anything to note for CFP?',
+  services: 'Which services or agencies are involved?', plan: 'What happens next?',
+};
+const STEP_LABEL = Object.fromEntries([...HEAD_FIELDS.map(([k, l]) => [k, l]), ...SECTIONS]);
+
 async function noteForm(clientId, noteId) {
   const c = await DB.get('clients', clientId);
   if (!c) { location.hash = '#/'; return; }
   const n = noteId ? await DB.get('notes', noteId) : null;
   const legacy = ['presentingNeed', 'korero', 'strengths', 'actions', 'culturalConsiderations', 'followUp'];
-  const val = k => {
-    if (!n) return '';
-    if (k === 'general' && !('general' in n)) return legacy.map(x => n[x]).filter(Boolean).join('\n');
-    return n[k] ?? '';
-  };
   const today = toDateInput(Date.now());
-  const dateVal = n?.visitDate || (n ? toDateInput(n.dateTime) : today);
-  let currentId = n?.id;
-  const sect = (k, l, inner) => `<div class="sect" id="w-${k}"><div class="shead"><label for="f-${k}">${l}</label><span class="tick" aria-hidden="true">${ICON_CHECK}</span></div>${inner}${micBtn('f-' + k, 'Dictate ' + l)}</div>`;
-  app.innerHTML = `${head(noteId ? 'Edit note' : 'New note', `#/client/${clientId}`, noteId ? '<button class="btn small ghost danger-text" id="delnote" type="button">Delete</button>' : '')}
-    <p class="sub">${esc(c.name)}</p>
-    <form id="nf" class="stack">
-      <div class="progress" id="prog" role="status"><div class="ptext"><strong id="pcount"></strong><span id="plabel"></span></div><div class="pbar"><i id="pfill"></i></div>
-        <div class="chips">${FIELD_KEYS.map(k => `<button type="button" class="chip" data-k="${k}">${ICON_CHECK}${CHIP_LABELS[k]}</button>`).join('')}</div></div>
-      <section class="card quick"><label for="quick">Quick dictation</label>
-        <p class="hint">Tap the microphone and say each heading followed by “colon”, for example “purpose colon first home visit, general colon …”. Say “next point” to start a new bullet. Then tap Sort into sections.</p>
-        <div class="field"><textarea id="quick" rows="4"></textarea>${micBtn('quick', 'Dictate')}</div>
-        <button type="button" class="btn ghost" id="sort">Sort into sections</button></section>
-      <div class="sect"><div class="shead"><label for="f-visitDate">Date</label></div><input id="f-visitDate" type="date" required value="${dateVal}"></div>
-      ${HEAD_FIELDS.map(([k, l, ph]) => sect(k, l, `<input id="f-${k}" type="text" autocomplete="off" placeholder="${ph}" ${k === 'childSighted' ? 'list="yn"' : ''} value="${esc(val(k))}">`)).join('')}
-      <datalist id="yn"><option value="Yes"><option value="No"></datalist>
-      ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(val(k))}</textarea>`)).join('')}
-      <button class="btn" type="submit">Save note</button>
-      <div class="actions"><button type="button" class="btn ghost" id="wordbtn">Save as Word</button><button type="button" class="btn ghost" id="sendbtn">Send to my email</button></div>
-    </form>`;
-  const refresh = () => {
-    let done = 0;
-    for (const k of FIELD_KEYS) {
-      const ok = $('#f-' + k).value.trim() !== ''; if (ok) done++;
-      $('#w-' + k).classList.toggle('filled', ok); $(`.chip[data-k="${k}"]`).classList.toggle('done', ok);
-    }
-    $('#pcount').textContent = `${done} of ${FIELD_KEYS.length}`;
-    $('#plabel').textContent = done === FIELD_KEYS.length ? 'Complete, ready to send' : 'sections filled';
-    $('#pfill').style.width = (done / FIELD_KEYS.length * 100) + '%';
-    $('#prog').classList.toggle('complete', done === FIELD_KEYS.length);
-  };
-  $('#nf').addEventListener('input', refresh);
-  $$('.chip').forEach(ch => ch.onclick = () => {
-    const w = $('#w-' + ch.dataset.k);
-    w.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
-    $('#f-' + ch.dataset.k).focus({ preventScroll: true });
-  });
-  refresh();
-  $$('.mic').forEach(b => b.onclick = () => toggleDictation(b, $('#' + b.dataset.for)));
-  $('#sort').onclick = () => {
-    const parsed = parseHeadings($('#quick').value);
-    for (const [k, v] of Object.entries(parsed)) {
-      const el = $('#f-' + k); if (!el) continue;
-      if (el.tagName === 'TEXTAREA') el.value = el.value.trim() ? el.value.replace(/\s+$/, '') + '\n' + v : v;
-      else el.value = appendText(el.value, v);
-    }
-    $('#quick').value = ''; refresh(); toast('Sorted into sections.');
-  };
-  const persist = async () => {
-    stopDictation();
-    const rec = { ...(n || {}), clientId };
-    rec.visitDate = $('#f-visitDate').value || today;
-    rec.dateTime = new Date(rec.visitDate + 'T12:00:00').getTime();
-    for (const [k] of [...HEAD_FIELDS, ...SECTIONS]) rec[k] = $('#f-' + k).value.trim();
-    const q = $('#quick').value.trim();
-    if (q) { rec.general = rec.general ? rec.general + '\n' + q : q; $('#f-general').value = rec.general; $('#quick').value = ''; refresh(); }
-    if (currentId) rec.id = currentId;
-    currentId = await DB.put('notes', rec); rec.id = currentId;
+  const vals = { visitDate: n?.visitDate || (n ? toDateInput(n.dateTime) : today) };
+  for (const k of FIELD_KEYS) vals[k] = n ? ((k === 'general' && !('general' in n)) ? legacy.map(x => n[x]).filter(Boolean).join('\n') : (n[k] ?? '')) : '';
+  if (!n) vals.present = (c.usualPresent ?? ['SW']).join(', ');           // autofill Present
+  let currentId = n?.id, dirty = false, deleted = false, userEdited = false, timer = null, chain = Promise.resolve();
+  let mode = n ? 'review' : 'guide', step = 0, saveText = 'Autosave on'; const extraNames = [];
+  const total = FIELD_KEYS.length;
+
+  /* ---- autosave (reads the values, never the screen) ---- */
+  const setState = t => { saveText = t; const el = $('#saveState'); if (el) el.textContent = t; };
+  const build = () => {
+    const rec = { ...(n || {}), clientId }; delete rec.draftTranscript;
+    rec.visitDate = vals.visitDate || today; rec.dateTime = new Date(rec.visitDate + 'T12:00:00').getTime();
+    for (const k of FIELD_KEYS) rec[k] = (vals[k] || '').trim();
     return rec;
   };
-  $('#nf').onsubmit = async e => { e.preventDefault(); await persist(); location.hash = `#/client/${clientId}`; };
-  $('#wordbtn').onclick = async () => {
-    const rec = await persist();
-    download(docxName(rec, c), buildDocx(rec), DOCX_MIME);
-    toast('Saved as Word in your Downloads.');
+  const learnPresent = async str => {
+    const fresh = await DB.get('clients', clientId); if (!fresh) return;
+    const usual = fresh.usualPresent ?? ['SW'], known = fresh.knownPresent || [], has = (list, x) => list.some(u => u.toLowerCase() === x.toLowerCase());
+    const add = splitNames(str).filter(x => !has(usual, x) && !has(known, x));
+    if (add.length) await DB.put('clients', { ...fresh, knownPresent: [...known, ...add] });
   };
-  $('#sendbtn').onclick = async () => { const rec = await persist(); await sendWord(rec, c); };
-  if (noteId) $('#delnote').onclick = async () => {
-    if (await confirmBox('Delete this note? This can’t be undone.')) { await DB.del('notes', noteId); location.hash = `#/client/${clientId}`; }
+  const save = (final = false) => {
+    if (deleted) return Promise.resolve(null);
+    if (final) stopDictation();
+    if (!final && !currentId && !userEdited) return Promise.resolve(null);
+    const rec = build();
+    if (!final && !currentId && !FIELD_KEYS.some(k => rec[k])) return Promise.resolve(null);
+    const p = chain.then(async () => {
+      if (deleted) return null;
+      if (currentId) rec.id = currentId;
+      currentId = await DB.put('notes', rec); rec.id = currentId; dirty = false;
+      setState('Saved ' + new Date().toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' }));
+      const del = $('#delnote'); if (del) del.hidden = false;
+      if (final) await learnPresent(rec.present);
+      return rec;
+    }).catch(() => { setState('Couldn’t autosave. Tap Save note.'); return null; });
+    chain = p; return p;
   };
+  const queueSave = () => { dirty = true; setState('Saving…'); clearTimeout(timer); timer = setTimeout(() => save(false), 700); };
+  const change = (k, v) => { vals[k] = v; userEdited = true; queueSave(); };
+  const flush = () => { clearTimeout(timer); return dirty && !deleted ? save(false) : chain; };
+  const onHide = () => { if (document.hidden) flush(); };
+  document.addEventListener('visibilitychange', onHide); window.addEventListener('pagehide', flush);
+  leaveNote = () => { document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', flush); return flush(); };
+
+  const orbHtml = '<button type="button" class="orb" id="orb" data-for="g-in" aria-label="Start talking"><span class="ring"></span><span class="ring r2"></span>' + ICON_MIC + '</button><div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>';
+  const wire = () => $$('.mic, .orb').forEach(b => b.onclick = () => { if (navigator.vibrate) navigator.vibrate(8); toggleDictation(b, $('#' + b.dataset.for)); });
+
+  /* ---- guided walk-through: one heading at a time ---- */
+  function drawGuide() {
+    stopDictation();
+    const key = FIELD_KEYS[step];
+    let body = '';
+    if (key === 'present') {
+      body = `<div class="pchips" id="pchips"></div>
+        <div class="padd"><input id="padd" type="text" autocomplete="off" placeholder="Add someone"><button type="button" class="btn ghost" id="paddbtn">Add</button></div>
+        <p class="muted" id="ppreview"></p>
+        <button type="button" class="linkbtn" id="premember">Make this the usual group for ${esc(c.name)}</button>`;
+    } else if (key === 'childSighted') {
+      body = '<div class="bigyn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>';
+    } else if (key === 'purpose') {
+      body = `${orbHtml}<input id="g-in" type="text" autocomplete="off" placeholder="e.g. first home visit" value="${esc(vals[key])}">`;
+    } else {
+      body = `${orbHtml}<textarea id="g-in" rows="6" placeholder="Your words appear here, one bullet per line. You can edit them.">${esc(vals[key])}</textarea>
+        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>`;
+    }
+    app.innerHTML = `${head('New note', `#/client/${clientId}`)}
+      <p class="sub">${esc(c.name)} · <span id="saveState">${esc(saveText)}</span></p>
+      <div class="gprog"><div class="gtext"><strong>Step ${step + 1} of ${total}</strong><span>${STEP_LABEL[key]}</span></div><div class="pbar"><i style="width:${(step + 1) / total * 100}%"></i></div></div>
+      <section class="card gstep ${SECTIONS.some(([k]) => k === key) ? 's-' + key : ''}"><h2>${STEP_LABEL[key]}</h2><p class="hint">${STEP_PROMPTS[key]}</p>${body}</section>
+      <div class="gnav"><button type="button" class="btn ghost" id="gback">Back</button><button type="button" class="btn" id="gnext"></button></div>
+      <button type="button" class="linkbtn" id="greview">Skip to review</button>`;
+    const nextBtn = $('#gnext');
+    const syncNext = () => { nextBtn.textContent = step === total - 1 ? 'Review' : (vals[key] || '').trim() ? 'Next' : 'Skip'; };
+    syncNext();
+    $('#gback').onclick = () => { if (step > 0) { step--; drawGuide(); } else location.hash = `#/client/${clientId}`; };
+    nextBtn.onclick = () => { if (step < total - 1) { step++; drawGuide(); } else { mode = 'review'; draw(); } };
+    $('#greview').onclick = () => { mode = 'review'; draw(); };
+    wire();
+    const gi = $('#g-in');
+    if (gi) gi.addEventListener('input', () => { change(key, gi.value); syncNext(); });
+    const pol = $('#polish'); if (pol) pol.onchange = e => localStorage.setItem('cf_polish', e.target.checked ? '1' : '0');
+    if (key === 'childSighted') {
+      const paint = () => $$('.bigyn button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v.toLowerCase() === (vals.childSighted || '').trim().toLowerCase())));
+      paint();
+      $$('.bigyn button').forEach(b => b.onclick = () => { if (navigator.vibrate) navigator.vibrate(8); change('childSighted', (vals.childSighted || '').toLowerCase() === b.dataset.v.toLowerCase() ? '' : b.dataset.v); paint(); syncNext(); });
+    }
+    if (key === 'present') {
+      const sel = new Set(splitNames(vals.present).map(x => x.toLowerCase()));
+      const options = () => { const out = []; for (const x of [...(c.usualPresent ?? ['SW']), ...(c.knownPresent || []), ...splitNames(vals.present), ...extraNames]) if (x && !out.some(o => o.toLowerCase() === x.toLowerCase())) out.push(x); return out; };
+      const paint = () => {
+        const opts = options();
+        $('#pchips').innerHTML = opts.map(o => `<button type="button" class="pchip" aria-pressed="${sel.has(o.toLowerCase())}" data-n="${esc(o)}">${esc(o)}</button>`).join('');
+        const chosen = opts.filter(o => sel.has(o.toLowerCase()));
+        $('#ppreview').textContent = chosen.length ? 'Present: ' + chosen.join(', ') : 'Nobody selected yet.';
+        $$('.pchip').forEach(b => b.onclick = () => { const k = b.dataset.n.toLowerCase(); sel.has(k) ? sel.delete(k) : sel.add(k); change('present', options().filter(o => sel.has(o.toLowerCase())).join(', ')); paint(); syncNext(); });
+        syncNext();
+      };
+      const addName = () => {
+        const v = $('#padd').value.trim(); if (!v) return;
+        if (!options().some(o => o.toLowerCase() === v.toLowerCase())) extraNames.push(v);
+        sel.add(v.toLowerCase()); change('present', options().filter(o => sel.has(o.toLowerCase())).join(', ')); $('#padd').value = ''; paint();
+      };
+      $('#paddbtn').onclick = addName; $('#padd').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addName(); } });
+      $('#premember').onclick = async () => {
+        const fresh = await DB.get('clients', clientId);
+        await DB.put('clients', { ...fresh, usualPresent: splitNames(vals.present) }); c.usualPresent = splitNames(vals.present);
+        toast(`Saved. New notes for ${c.name} will start with these people.`);
+      };
+      paint();
+    }
+  }
+
+  /* ---- review: everything on one screen, editable ---- */
+  function drawReview() {
+    stopDictation();
+    const sect = (k, l, inner, extra = '') => `<div class="sect s-${k}" id="w-${k}"><div class="shead"><label for="f-${k}">${l}</label>${extra}<span class="tick" aria-hidden="true">${ICON_CHECK}</span></div>${inner}${micBtn('f-' + k, 'Dictate ' + l)}</div>`;
+    app.innerHTML = `${head('Review note', `#/client/${clientId}`, `<button class="btn small ghost danger-text" id="delnote" type="button"${currentId ? '' : ' hidden'}>Delete</button>`)}
+      <p class="sub">${esc(c.name)} · <span id="saveState">${esc(saveText)}</span></p>
+      <form id="nf" class="stack">
+        <div class="progress" id="prog" role="status"><div class="ptext"><strong id="pcount"></strong><span id="plabel"></span></div><div class="pbar"><i id="pfill"></i></div>
+          <div class="chips">${FIELD_KEYS.map(k => `<button type="button" class="chip" data-k="${k}">${ICON_CHECK}${CHIP_LABELS[k]}</button>`).join('')}</div></div>
+        ${!n ? '<button type="button" class="btn ghost" id="tosteps">Back to steps</button>' : ''}
+        <div class="sect"><div class="shead"><label for="f-visitDate">Date</label></div><input id="f-visitDate" type="date" required value="${esc(vals.visitDate)}"></div>
+        ${HEAD_FIELDS.map(([k, l, ph]) => sect(k, l, `<input id="f-${k}" type="text" autocomplete="off" placeholder="${ph}" value="${esc(vals[k])}">`, k === 'childSighted' ? '<div class="seg" id="yn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>' : '')).join('')}
+        ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(vals[k])}</textarea>`)).join('')}
+        <button class="btn" type="submit">Save note</button>
+        <div class="actions"><button type="button" class="btn ghost" id="wordbtn">Save as Word</button><button type="button" class="btn ghost" id="sendbtn">Send to my email</button></div>
+      </form>`;
+    const refresh = () => {
+      let done = 0;
+      for (const k of FIELD_KEYS) {
+        const ok = (vals[k] || '').trim() !== ''; if (ok) done++;
+        $('#w-' + k).classList.toggle('filled', ok); $(`.chip[data-k="${k}"]`).classList.toggle('done', ok);
+      }
+      $('#pcount').textContent = `${done} of ${total}`;
+      $('#plabel').textContent = done === total ? 'Complete, ready to send' : 'sections filled';
+      $('#pfill').style.width = (done / total * 100) + '%';
+      $('#prog').classList.toggle('complete', done === total);
+      const yn = (vals.childSighted || '').trim().toLowerCase();
+      $$('#yn button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v.toLowerCase() === yn)));
+    };
+    $('#nf').addEventListener('input', e => {
+      const id = e.target.id || '';
+      if (id === 'f-visitDate') change('visitDate', e.target.value);
+      else if (id.startsWith('f-')) change(id.slice(2), e.target.value);
+      refresh();
+    });
+    $$('.chip').forEach(ch => ch.onclick = () => {
+      $('#w-' + ch.dataset.k).scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+      $('#f-' + ch.dataset.k).focus({ preventScroll: true });
+    });
+    $$('#yn button').forEach(b => b.onclick = () => {
+      if (navigator.vibrate) navigator.vibrate(8);
+      const el = $('#f-childSighted'); el.value = el.value.trim().toLowerCase() === b.dataset.v.toLowerCase() ? '' : b.dataset.v;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    wire(); refresh();
+    const ts = $('#tosteps'); if (ts) ts.onclick = () => { mode = 'guide'; step = 0; draw(); };
+    $('#nf').onsubmit = async e => { e.preventDefault(); await save(true); location.hash = `#/client/${clientId}`; };
+    $('#wordbtn').onclick = async () => {
+      const rec = await save(true); if (!rec) return;
+      download(docxName(rec, c), buildDocx(rec), DOCX_MIME); toast('Saved as Word in your Downloads.');
+    };
+    $('#sendbtn').onclick = async () => { const rec = await save(true); if (rec) await sendWord(rec, c); };
+    $('#delnote').onclick = async () => {
+      if (!await confirmBox('Delete this note? This can’t be undone.')) return;
+      deleted = true; clearTimeout(timer);
+      await chain; if (currentId) await DB.del('notes', currentId);
+      location.hash = `#/client/${clientId}`;
+    };
+  }
+  const draw = () => mode === 'guide' ? drawGuide() : drawReview();
+  draw();
 }
 
 async function remindersView() {
   const rs = await DB.all('reminders');
   const names = Object.fromEntries((await DB.all('clients')).map(c => [c.id, c.name]));
   rs.sort((a, b) => (a.done - b.done) || (a.time - b.time));
-  app.innerHTML = `<header class="hero"><h1>Reminders</h1><p>Alerts ring while Case Flow is open. For alarms when it’s closed, add a reminder to your phone calendar.</p></header>
+  app.innerHTML = `<header class="hero"><h1>Reminders</h1><p>${cloudConfigured() ? 'Push alerts while Case Flow is closed work after you sign in, sync, and enable push in Settings.' : 'Sign-in and cloud push setup are needed for alerts while Case Flow is closed.'} While it is open, reminders alert here.</p></header>
     <button class="btn" id="newrem" type="button">New reminder</button>
     ${rs.length ? `<ul class="list" style="margin-top:1rem">${rs.map(r => `<li class="row ${r.done ? '' : 'live'}"><div class="grow"><b>${esc(r.title)}</b><span>${fmtDT(r.time)}${r.repeatDaily ? ' · daily' : r.done ? ' · done' : ''}<br>${esc(names[r.clientId] || 'General')}</span></div>
-      ${r.done ? '' : `<button class="btn small ghost" data-ics="${r.id}" type="button">Calendar</button>`}<button class="icon-btn" data-rem="${r.id}" aria-label="Delete reminder">${ICON_TRASH}</button></li>`).join('')}</ul>` : '<p class="empty">No reminders yet. Add one for paperwork or a client follow-up.</p>'}`;
+      <button class="icon-btn" data-rem="${r.id}" aria-label="Delete reminder">${ICON_TRASH}</button></li>`).join('')}</ul>` : '<p class="empty">No reminders yet. Add one for paperwork or a client follow-up.</p>'}`;
   $('#newrem').onclick = async () => { if (await reminderDialog(0, '')) remindersView(); };
   $$('[data-rem]').forEach(b => b.onclick = async () => { await DB.del('reminders', +b.dataset.rem); remindersView(); });
-  $$('[data-ics]').forEach(b => b.onclick = () => { const r = rs.find(x => x.id === +b.dataset.ics); download('case-flow-reminder.ics', icsText(r), 'text/calendar'); });
 }
 
 async function settingsView() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
+  const isLight = document.documentElement.dataset.theme === 'light';
+  const cloudSection = !cloudConfigured()
+    ? '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Supabase setup is needed before you can sign in. Follow SUPABASE-SETUP.md, then add the project URL and public key to supabase-config.js.</p></section>'
+    : cloudUser
+      ? `<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Signed in as ${esc(cloudUser.email || 'your account')}. Notes and reminders sync to this account.</p><div class="actions"><button class="btn" id="syncnow" type="button">Sync now</button>${window.CASEFLOW_SUPABASE?.vapidPublicKey ? '<button class="btn ghost" id="pushon" type="button">Enable push reminders</button>' : '<span class="hint">Add the VAPID public key in supabase-config.js after setup to enable push.</span>'}<button class="btn ghost" id="signout" type="button">Sign out</button></div><p class="hint" id="cloudstatus" role="status"></p></section>`
+      : '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Sign in on each device to sync notes and reminders. Your existing device data will be merged into this account on first sync.</p><label for="cloudemail">Email</label><input id="cloudemail" type="email" autocomplete="email"><label for="cloudpass" style="margin-top:.6rem">Password</label><input id="cloudpass" type="password" autocomplete="current-password"><div class="actions"><button class="btn" id="cloudlogin" type="button">Sign in</button><button class="btn ghost" id="cloudsignup" type="button">Create account</button></div><p class="hint" id="cloudstatus" role="status"></p></section>';
   app.innerHTML = `<header class="hero"><h1>Settings</h1></header>
+    <section class="section card"><h2 style="margin-top:0">Appearance</h2>
+      <p class="hint">Choose the look that feels comfortable. Your choice is saved on this device; the accent color follows AROHA’s centre for the current weekday.</p>
+      <label class="switchrow compact theme-switch"><input id="themeToggle" type="checkbox" role="switch" aria-label="Use light appearance" ${isLight ? 'checked' : ''}><span>Light appearance <small id="themeName">${isLight ? 'On' : 'Off · dark appearance active'}</small></span></label></section>
     <section class="section card"><h2 style="margin-top:0">Screen lock</h2>
       <p class="hint">${hasPin() ? 'A PIN is set. Case Flow locks after a minute in the background.' : 'Add a PIN so nobody can open your notes if they pick up your phone. It’s a screen lock, not encryption.'}</p>
       <button class="btn ghost" id="setpin" type="button">${hasPin() ? 'Change PIN' : 'Set a PIN'}</button>
       ${hasPin() ? '<button class="btn ghost danger-text" id="rmpin" type="button">Remove PIN</button>' : ''}</section>
+    ${cloudSection}
     <section class="section card"><h2 style="margin-top:0">Notifications</h2>
-      <p class="hint">${perm === 'granted' ? 'Notifications are on.' : perm === 'denied' ? 'Notifications are blocked. Allow them in your browser’s site settings.' : perm === 'unsupported' ? 'This browser doesn’t support notifications. On iPhone, add Case Flow to your Home Screen first.' : 'Allow notifications so reminders can alert you while the app is in the background.'}</p>
-      ${perm === 'default' ? '<button class="btn ghost" id="notif" type="button">Allow notifications</button>' : ''}</section>
+      <p class="hint">${perm === 'granted' ? 'Device notifications are allowed.' : perm === 'denied' ? 'Notifications are blocked. Allow them in your browser’s site settings.' : perm === 'unsupported' ? 'This browser doesn’t support notifications. On iPhone, add Case Flow to your Home Screen first.' : 'Allow push reminders from your signed-in account so they can arrive when Case Flow is closed.'}</p>
+      ${perm === 'default' && !cloudUser ? '<p class="hint">Sign in first, then enable push from the account section above.</p>' : ''}</section>
     <section class="section card"><h2 style="margin-top:0">Send notes to</h2>
       <p class="hint">Your email address. It stays on this phone. When you tap Send to my email, it’s copied so you can paste it into the To box.</p>
       <input id="mail" type="email" autocomplete="email" aria-label="Your email address" value="${esc(localStorage.getItem('cf_email') || '')}">
       <button class="btn ghost" id="savemail" type="button">Save email</button></section>
     <section class="section card"><h2 style="margin-top:0">Backup</h2>
-      <p class="hint">Your data lives only on this device. If you clear browser data or change phones it’s gone, so export a backup regularly. The backup file is not encrypted, so store it somewhere private.</p>
+      <p class="hint">${cloudUser ? 'Cloud sync keeps clients, notes, and reminders in your account. A separate export is still useful as a backup.' : 'Your data lives only on this device. If you clear browser data or change phones it’s gone, so export a backup regularly.'} The backup file is not encrypted, so store it somewhere private.</p>
       <button class="btn ghost" id="export" type="button">Export backup</button>
       <button class="btn ghost" id="import" type="button">Restore from backup</button><input id="file" type="file" accept="application/json,.json" hidden></section>`;
+  $('#themeToggle').onchange = e => {
+    const selected = applyTheme(e.target.checked ? 'light' : 'dark');
+    localStorage.setItem('cf_theme', selected);
+    $('#themeName').textContent = selected === 'light' ? 'On' : 'Off · dark appearance active';
+  };
   $('#setpin').onclick = async () => { const p = await pinDialog(); if (p) { await setPin(p); toast('PIN saved.'); settingsView(); } };
   if (hasPin()) $('#rmpin').onclick = async () => { if (await confirmBox('Remove the PIN lock?', 'Remove')) { localStorage.removeItem(PIN_KEY); settingsView(); } };
-  if (perm === 'default') $('#notif').onclick = async () => { await Notification.requestPermission(); settingsView(); };
+  if (cloudConfigured() && !cloudUser) {
+    const submitAuth = async mode => {
+      const email = $('#cloudemail').value.trim(), password = $('#cloudpass').value;
+      const status = $('#cloudstatus'); if (!email || !password) { status.textContent = 'Enter your email and password.'; return; }
+      status.textContent = mode === 'signup' ? 'Creating account…' : 'Signing in…';
+      let result;
+      try { result = mode === 'signup' ? await cloud.auth.signUp({ email, password }) : await cloud.auth.signInWithPassword({ email, password }); }
+      catch (e) { status.textContent = e.message || 'Could not connect to Supabase.'; return; }
+      if (result.error) { status.textContent = result.error.message; return; }
+      if (mode === 'signup' && !result.data.session) { status.textContent = 'Check your email to confirm the account, then sign in here.'; return; }
+      cloudUser = result.data.user;
+      let syncError = '';
+      try { await syncCloud({ quiet: true }); } catch (e) { syncError = e.message || 'Could not sync yet.'; }
+      settingsView(); if (syncError) $('#cloudstatus').textContent = `Signed in, but sync failed: ${syncError}`;
+    };
+    $('#cloudlogin').onclick = () => submitAuth('login');
+    $('#cloudsignup').onclick = () => submitAuth('signup');
+  }
+  if (cloudUser) {
+    $('#syncnow').onclick = async () => { $('#cloudstatus').textContent = 'Syncing…'; try { await syncCloud(); $('#cloudstatus').textContent = 'Synced.'; } catch (e) { $('#cloudstatus').textContent = e.message || 'Sync failed.'; } };
+    const pushButton = $('#pushon'); if (pushButton) pushButton.onclick = async () => { try { await registerPushSubscription({ ask: true }); toast('Push reminders are enabled on this device.'); } catch (e) { toast(e.message || 'Could not enable push reminders.'); } };
+    $('#signout').onclick = async () => {
+      try {
+        const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
+        if (sub) { await cloud.from('push_subscriptions').delete().eq('user_id', cloudUser.id).eq('endpoint', sub.endpoint); await sub.unsubscribe(); }
+      } catch { /* signing out must still work if push is unavailable */ }
+      await cloud.auth.signOut(); cloudUser = null; settingsView();
+    };
+  }
   $('#savemail').onclick = () => { localStorage.setItem('cf_email', $('#mail').value.trim()); toast('Email saved.'); };
   $('#export').onclick = async () => {
-    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders') };
+    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), reflection: { practice: practiceState(), quote: localStorage.getItem('cf_aroha_quote') } };
     download(`case-flow-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data), 'application/json');
   };
   $('#import').onclick = () => $('#file').click();
@@ -563,9 +904,131 @@ async function settingsView() {
       if (d.app !== 'case-flow' || !Array.isArray(d.clients)) throw new Error('bad');
       if (!await confirmBox('Replace everything in Case Flow with this backup?', 'Replace')) return;
       for (const s of ['clients', 'notes', 'reminders']) { await DB.clear(s); for (const o of d[s] || []) await DB.put(s, o); }
+      if (d.reflection?.practice) localStorage.setItem('cf_aroha_practice', JSON.stringify(d.reflection.practice)); else localStorage.removeItem('cf_aroha_practice');
+      if (d.reflection?.quote) localStorage.setItem('cf_aroha_quote', d.reflection.quote); else localStorage.removeItem('cf_aroha_quote');
       toast('Backup restored.'); location.hash = '#/';
     } catch { toast('That file isn’t a Case Flow backup.'); }
   };
+}
+
+/* ================= AROHA-inspired daily reflection ================= */
+const AROHA_WHakatauki = [
+  { mi: 'He tangata! He tangata! He tangata!', en: 'It is people, it is people, it is people.', note: 'A reminder that people are at the heart of wellbeing.' },
+  { mi: 'Whaowhia te kete mātauranga.', en: 'Fill the basket of knowledge.', note: 'Keep learning and gathering knowledge.' },
+  { mi: 'Mā te wā.', en: 'Time will tell.', note: 'Some things become clear in their own time.' },
+  { mi: 'Kia kaha, kia māia, kia manawanui.', en: 'Be strong, be brave, be steadfast.', note: 'A call to meet difficulty with courage and persistence.' },
+  { mi: 'Ehara taku toa i te toa takitahi, engari he toa takitini.', en: 'My strength is not mine alone; it comes from many.', note: 'Recognise the people and relationships that support us.' },
+  { mi: 'Nāu te rourou, nāku te rourou, ka ora ai te iwi.', en: 'With your food basket and mine, the people will thrive.', note: 'Shared contributions help a community flourish.' },
+  { mi: 'Aroha mai, aroha atu.', en: 'Love received, love returned.', note: 'Care and kindness are reciprocal.' },
+];
+const AROHA_CENTRES = [
+  { key: 'sacral', day: 'Monday', name: 'Creativity', color: '#c9803d', gif: 'golden_meditation_loop.gif', focus: 'Feeling, connection, and making space for creative energy.' },
+  { key: 'solar', day: 'Tuesday', name: 'Agency', color: '#d3ab3f', gif: 'golden_hex_loop.gif', focus: 'Confidence, choice, and taking purposeful action.' },
+  { key: 'throat', day: 'Wednesday', name: 'Expression', color: '#3f7ea8', gif: 'blue_loop.gif', focus: 'Listening, speaking clearly, and sharing what matters.' },
+  { key: 'eye', day: 'Thursday', name: 'Third eye · Perspective', color: '#5a5aa0', gif: 'violet_loop.gif', focus: 'Reflection, insight, and seeing the wider picture.' },
+  { key: 'heart', day: 'Friday', name: 'Connection', color: '#4f8f6b', gif: 'green_heart_loop.gif', focus: 'Care, compassion, and relationships.' },
+  { key: 'root', day: 'Saturday', name: 'Foundation', color: '#b8443a', gif: 'meditation_loop.gif', focus: 'Grounding, safety, and the things that help us feel steady.' },
+  { key: 'crown', day: 'Sunday', name: 'Crown', color: '#8a5aa8', gif: 'lavender_loop.gif', focus: 'Purpose, belonging, and connection to something larger.' },
+];
+const AROHA_ASCENDING = ['root', 'sacral', 'solar', 'heart', 'throat', 'eye', 'crown'];
+function applyDailyColor() {
+  const dayName = new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(new Date());
+  const centre = AROHA_CENTRES.find(c => c.day === dayName);
+  if (!centre) return false;
+  const root = document.documentElement, changed = root.dataset.dayColor !== centre.key;
+  root.dataset.dayColor = centre.key;
+  root.style.setProperty('--day-color', centre.color);
+  root.style.setProperty('--day-gif', `url("https://qwintzbeatz.github.io/AROHA/${centre.gif}")`);
+  return changed;
+}
+applyDailyColor();
+let arohaSessionTimer = null;
+function localDayKey(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+function arohaTodayIndex() {
+  const key = 'cf_aroha_quote', today = localDayKey();
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || 'null');
+    if (saved?.date === today && Number.isInteger(saved.index)) return saved.index % AROHA_WHakatauki.length;
+  } catch { /* use date-based default */ }
+  const day = Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime() / 86400000);
+  return ((day % AROHA_WHakatauki.length) + AROHA_WHakatauki.length) % AROHA_WHakatauki.length;
+}
+function saveArohaQuote(index) { localStorage.setItem('cf_aroha_quote', JSON.stringify({ date: localDayKey(), index })); }
+function moonPhase(date = new Date()) {
+  const cycle = 29.530588853;
+  const age = ((date.getTime() - Date.UTC(2000, 0, 6, 18, 14)) / 86400000 % cycle + cycle) % cycle;
+  const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
+  const index = Math.round(age / cycle * 8) % 8;
+  return { name: names[index], age: Math.round(age), illumination: Math.round((1 - Math.cos(2 * Math.PI * age / cycle)) / 2 * 100) };
+}
+function practiceState() {
+  try { return JSON.parse(localStorage.getItem('cf_aroha_practice') || '{}') || {}; } catch { return {}; }
+}
+function streakCount(log, today = new Date()) {
+  let count = 0, cursor = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  while ((log[localDayKey(cursor)] || []).length) { count++; cursor.setDate(cursor.getDate() - 1); }
+  return count;
+}
+function stopArohaSession() {
+  clearInterval(arohaSessionTimer); arohaSessionTimer = null;
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+}
+function arohaView() {
+  const today = new Date(), idx = arohaTodayIndex(), quote = AROHA_WHakatauki[idx], moon = moonPhase(today), log = practiceState();
+  const todayKey = localDayKey(today), checked = log[todayKey] || [];
+  const weekday = (today.getDay() + 6) % 7;
+  const todayCentre = AROHA_CENTRES.find(c => c.day === new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(today));
+  app.innerHTML = `<header class="hero"><h1>Daily reflection</h1><p>A whakataukī, a moment to pause, and a simple practice for today.</p></header>
+    <section class="section card aroha-quote" aria-labelledby="aqtitle"><div class="hint">${esc(fmtD(today.getTime()))} · WHAKATAUKĪ O TE RĀ</div>
+      <h2 id="aqtitle" lang="mi">${esc(quote.mi)}</h2><p class="aroha-translation">${esc(quote.en)}</p><p>${esc(quote.note)}</p>
+      <div class="row aroha-actions"><button class="btn" id="aqnext" type="button">⟳ New whakataukī</button><button class="btn ghost" id="aqread" type="button">🔊 Read aloud</button></div>
+      <small class="hint">Whakataukī and translations can vary by iwi, context, and source. <a href="https://maoridictionary.co.nz/" target="_blank" rel="noreferrer">Te Aka Māori Dictionary</a></small></section>
+    <section class="section card"><div class="row"><div class="grow"><h2>Today’s rhythm</h2><p class="hint"><span class="day-swatch" aria-hidden="true"></span>${esc(todayCentre.day)} · ${esc(todayCentre.name)}: ${esc(todayCentre.focus)}</p></div><div class="moonbadge" aria-label="Approximate lunar phase">${'◐'}<b>${esc(moon.name)}</b><small>About ${moon.age} days into cycle · ${moon.illumination}% lit</small></div></div>
+      <p class="hint">This is a general astronomical estimate. Maramataka names and practices differ across iwi and rohe; use local knowledge for local observance.</p></section>
+    <section class="section card"><h2>Seven day pathway</h2><p class="hint">A contemporary reflection framework presented by AROHA. The centre model is a synthesis, not a universal Māori framework.</p>
+      <div class="row aroha-switch" role="group" aria-label="Pathway order"><button class="btn small ghost" data-path="up" type="button">Ascending</button><button class="btn small ghost" data-path="down" type="button">Descending</button><button class="btn small ghost active" data-path="week" type="button">This week</button></div><ol class="aroha-path" id="apath"></ol></section>
+    <section class="section card"><div class="row"><div class="grow"><h2>Practice tracker</h2><p class="hint"><b id="astreak">${streakCount(log)}</b> day streak · Tap a centre you reflected on today.</p></div></div><div class="aroha-checkins">${AROHA_CENTRES.map((c, i) => `<button class="pchip ${checked.includes(c.key) ? 'done' : ''}" data-check="${c.key}" aria-pressed="${checked.includes(c.key)}" type="button">${esc(c.day.slice(0, 3))} · ${esc(c.name)}</button>`).join('')}</div></section>
+    <section class="section card"><h2>Guided reflection</h2><p class="hint">A short, optional pause through the seven themes. Use the voice guide if it is available in your browser.</p><label class="switchrow compact"><input id="avoice" type="checkbox"><span>Guided voice</span></label><div class="row aroha-actions"><button class="btn" id="astart" type="button">◎ Start guided session</button></div>
+      <div id="asession" class="aroha-session" hidden aria-live="polite"><div class="hint" id="aphase">Ready</div><h3 id="aphasename"></h3><p id="aphasedesc"></p><div class="pbar"><i id="aprogress"></i></div><div class="row"><b id="atimer">30 seconds</b><button class="btn small ghost" id="apause" type="button">Pause</button><button class="btn small ghost" id="askip" type="button">Skip phase</button><button class="btn small danger" id="aend" type="button">End session</button></div></div></section>
+    <details class="section card aroha-full"><summary>Explore the full AROHA experience</summary><p class="hint">Loads the original interactive learning resource and needs an internet connection.</p><iframe title="Full AROHA interactive learning resource" src="https://qwintzbeatz.github.io/AROHA/" loading="lazy" allow="autoplay" referrerpolicy="strict-origin-when-cross-origin"></iframe></details>
+    <p class="hint aroha-source">The reflection tools here are inspired by <a href="https://qwintzbeatz.github.io/AROHA/" target="_blank" rel="noreferrer">AROHA — The Unified Frequency Spectrum</a>. The source resource remains available above for its wider cultural, seasonal, arts, language, and learning material.</p>`;
+
+  const showQuote = () => { const q = AROHA_WHakatauki[idx]; $('#aqtitle').textContent = q.mi; $('#aqtitle').lang = 'mi'; $('.aroha-translation').textContent = q.en; $('#aqtitle').nextElementSibling.nextElementSibling.textContent = q.note; saveArohaQuote(idx); };
+  $('#aqnext').onclick = () => { idx = (idx + 1) % AROHA_WHakatauki.length; showQuote(); };
+  $('#aqread').onclick = () => {
+    if (!('speechSynthesis' in window)) { toast('Read aloud is not supported in this browser.'); return; }
+    window.speechSynthesis.cancel(); const q = AROHA_WHakatauki[idx];
+    const mi = new SpeechSynthesisUtterance(q.mi); mi.lang = 'mi-NZ'; mi.rate = 0.82;
+    const en = new SpeechSynthesisUtterance(q.en); en.lang = 'en-NZ'; en.rate = 0.92;
+    mi.onend = () => window.speechSynthesis.speak(en); window.speechSynthesis.speak(mi);
+  };
+  let pathMode = 'week';
+  const renderPath = () => {
+    const byKey = key => AROHA_CENTRES.find(c => c.key === key);
+    let centres = pathMode === 'week' ? [...AROHA_CENTRES.slice(weekday), ...AROHA_CENTRES.slice(0, weekday)] : AROHA_ASCENDING.map(byKey);
+    if (pathMode === 'down') centres.reverse();
+    $('#apath').innerHTML = centres.map(c => `<li style="--center-color:${c.color}"><b>${esc(c.day)} · ${esc(c.name)}</b><span>${esc(c.focus)}</span></li>`).join('');
+    $$('[data-path]').forEach(b => b.classList.toggle('active', b.dataset.path === pathMode));
+  };
+  $$('[data-path]').forEach(b => b.onclick = () => { pathMode = b.dataset.path; renderPath(); }); renderPath();
+  $$('[data-check]').forEach(b => b.onclick = () => {
+    const state = practiceState(), k = localDayKey(), set = new Set(state[k] || []);
+    if (set.has(b.dataset.check)) set.delete(b.dataset.check); else set.add(b.dataset.check);
+    if (set.size) state[k] = [...set]; else delete state[k];
+    localStorage.setItem('cf_aroha_practice', JSON.stringify(state));
+    const on = set.has(b.dataset.check); b.classList.toggle('done', on); b.setAttribute('aria-pressed', String(on)); $('#astreak').textContent = streakCount(state);
+  });
+  let phase = 0, remaining = 30, paused = false;
+  const sessionCentres = AROHA_ASCENDING.map(key => AROHA_CENTRES.find(c => c.key === key));
+  const speak = () => { if (!$('#avoice').checked || !('speechSynthesis' in window)) return; window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(`${sessionCentres[phase].name}. ${sessionCentres[phase].focus}`); u.lang = 'en-NZ'; window.speechSynthesis.speak(u); };
+  const paintPhase = () => { $('#aphase').textContent = `Phase ${phase + 1} of ${sessionCentres.length}`; $('#aphasename').textContent = sessionCentres[phase].name; $('#aphasedesc').textContent = sessionCentres[phase].focus; $('#atimer').textContent = `${remaining} seconds`; $('#aprogress').style.width = `${(30 - remaining) / 30 * 100}%`; };
+  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
+  $('#astart').onclick = () => { stopArohaSession(); phase = 0; remaining = 30; paused = false; $('#asession').hidden = false; $('#apause').textContent = 'Pause'; paintPhase(); speak(); arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000); };
+  $('#apause').onclick = () => { paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause'; if (paused && 'speechSynthesis' in window) window.speechSynthesis.pause(); else if ('speechSynthesis' in window) window.speechSynthesis.resume(); };
+  $('#askip').onclick = nextPhase;
+  $('#aend').onclick = () => { stopArohaSession(); $('#asession').hidden = true; };
 }
 
 /* ================= Router ================= */
@@ -576,20 +1039,26 @@ const routes = [
   [/^#\/client\/(\d+)\/edit$/, m => clientForm(+m[1])],
   [/^#\/note\/(\d+)\/(new|\d+)$/, m => noteForm(+m[1], m[2] === 'new' ? null : +m[2])],
   [/^#\/reminders$/, () => remindersView()],
+  [/^#\/aroha$/, () => arohaView()],
   [/^#\/settings$/, () => settingsView()],
 ];
 async function route() {
   if (locked) return;
+  if (leaveNote) { const f = leaveNote; leaveNote = null; await f(); }
+  applyDailyColor();
+  if (!location.hash.startsWith('#/aroha')) stopArohaSession();
   stopDictation();
   const h = location.hash || '#/';
   for (const [re, fn] of routes) { const m = h.match(re); if (m) { await fn(m); break; } }
-  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : 'clients';
+  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : h.startsWith('#/aroha') ? 'aroha' : 'clients';
   $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
+  app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter');
   window.scrollTo(0, 0);
 }
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
+  applyDailyColor();
   if (hasPin() && !locked && Date.now() - hiddenAt > 60000) lock();
   else if (!locked) checkReminders();
 });
@@ -599,6 +1068,10 @@ window.addEventListener('hashchange', route);
   try { await dbReady; } catch { app.innerHTML = '<p class="empty">Case Flow can’t store data in this browser. Turn off private browsing and try again.</p>'; return; }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  await initCloud().catch(() => {});
   if (hasPin()) lock(); else { route(); checkReminders(); }
   setInterval(checkReminders, 15000);
+  setInterval(() => {
+    if (applyDailyColor() && location.hash === '#/aroha' && !locked) arohaView();
+  }, 60000);
 })();
