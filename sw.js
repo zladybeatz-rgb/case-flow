@@ -1,6 +1,7 @@
 const CACHE = 'caseflow-v18';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest',
-  './supabase-config.js', './vendor/supabase.js', './icons/icon-192.png', './icons/icon-512.png'];
+  './supabase-config.js', './vendor/supabase.js', './icons/icon-192.png', './icons/icon-512.png',
+  './beats/beat-1.mp3', './beats/beat-2.mp3', './beats/beat-3.mp3'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));

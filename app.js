@@ -854,7 +854,12 @@ async function settingsView() {
     <section class="section card"><h2 style="margin-top:0">Backup</h2>
       <p class="hint">${cloudUser ? 'Cloud sync keeps clients, notes, and reminders in your account. A separate export is still useful as a backup.' : 'Your data lives only on this device. If you clear browser data or change phones it’s gone, so export a backup regularly.'} The backup file is not encrypted, so store it somewhere private.</p>
       <button class="btn ghost" id="export" type="button">Export backup</button>
-      <button class="btn ghost" id="import" type="button">Restore from backup</button><input id="file" type="file" accept="application/json,.json" hidden></section>`;
+      <button class="btn ghost" id="import" type="button">Restore from backup</button><input id="file" type="file" accept="application/json,.json" hidden></section>
+    <section class="section card"><h2 style="margin-top:0">Your beats</h2>
+      <p class="hint">Play your own productions in the background while you take notes or reflect.</p>
+      <label class="switchrow compact"><input id="beats-toggle" type="checkbox" role="switch" aria-label="Enable beats" ${beats.enabled ? 'checked' : ''}><span>Enable your beats</span></label>
+      <select id="beats-select" style="margin-top:.6rem;padding:.4rem;border-radius:6px">${beats.list.map(b => `<option value="${b.id}" ${beats.current === b.id ? 'selected' : ''}>${b.name}</option>`).join('')}</select>
+      <input type="range" id="beats-volume" min="0" max="1" step="0.1" value="${localStorage.getItem('cf_beats_volume') || '0.5'}" style="margin-top:.6rem;width:100%"></section>`;
   $('#themeToggle').onchange = e => {
     const selected = applyTheme(e.target.checked ? 'light' : 'dark');
     localStorage.setItem('cf_theme', selected);
@@ -909,6 +914,9 @@ async function settingsView() {
       toast('Backup restored.'); location.hash = '#/';
     } catch { toast('That file isn’t a Case Flow backup.'); }
   };
+  $('#beats-toggle').onchange = e => { beats.enabled = e.target.checked; localStorage.setItem('cf_beats', e.target.checked ? '1' : '0'); if (e.target.checked && beats.current !== 'none') beats.play(beats.current); else beats.stop(); };
+  $('#beats-select').onchange = e => { beats.set(e.target.value); };
+  $('#beats-volume').oninput = e => { beats.setVolume(Number(e.target.value)); };
 }
 
 /* ================= AROHA-inspired daily reflection ================= */
@@ -971,9 +979,43 @@ function streakCount(log, today = new Date()) {
   while ((log[localDayKey(cursor)] || []).length) { count++; cursor.setDate(cursor.getDate() - 1); }
   return count;
 }
+/* ================= Beats player (your productions) ================= */
+const beats = {
+  enabled: localStorage.getItem('cf_beats') === '1',
+  current: localStorage.getItem('cf_beats_current') || 'none',
+  audio: null,
+  list: [
+    { id: 'none', name: 'No beat', file: null },
+    { id: 'beat-1', name: 'Morning Reflection', file: 'beats/beat-1.mp3' },
+    { id: 'beat-2', name: 'Lo-fi Session', file: 'beats/beat-2.mp3' },
+    { id: 'beat-3', name: 'Deep Focus', file: 'beats/beat-3.mp3' }
+  ],
+  init() { if (this.enabled && this.current !== 'none') this.play(this.current); },
+  play(id) {
+    this.stop();
+    const b = this.list.find(x => x.id === id);
+    if (!b || !b.file) return;
+    this.audio = new Audio(b.file);
+    this.audio.loop = true;
+    this.audio.volume = Number(localStorage.getItem('cf_beats_volume') || 0.5);
+    this.audio.play().catch(() => {});
+  },
+  stop() { if (this.audio) { this.audio.pause(); this.audio.src = ''; this.audio = null; } },
+  toggle() {
+    this.enabled = !this.enabled; localStorage.setItem('cf_beats', this.enabled ? '1' : '0');
+    if (this.enabled && this.current !== 'none') this.play(this.current); else this.stop();
+  },
+  set(id) {
+    this.current = id; localStorage.setItem('cf_beats_current', id);
+    if (this.enabled) this.play(id);
+  },
+  setVolume(v) { if (this.audio) this.audio.volume = v; localStorage.setItem('cf_beats_volume', v); }
+};
+
 function stopArohaSession() {
   clearInterval(arohaSessionTimer); arohaSessionTimer = null;
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  beats.stop();
 }
 function arohaView() {
   const today = new Date(), idx = arohaTodayIndex(), quote = AROHA_WHakatauki[idx], moon = moonPhase(today), log = practiceState();
@@ -1025,7 +1067,7 @@ function arohaView() {
   const speak = () => { if (!$('#avoice').checked || !('speechSynthesis' in window)) return; window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(`${sessionCentres[phase].name}. ${sessionCentres[phase].focus}`); u.lang = 'en-NZ'; window.speechSynthesis.speak(u); };
   const paintPhase = () => { $('#aphase').textContent = `Phase ${phase + 1} of ${sessionCentres.length}`; $('#aphasename').textContent = sessionCentres[phase].name; $('#aphasedesc').textContent = sessionCentres[phase].focus; $('#atimer').textContent = `${remaining} seconds`; $('#aprogress').style.width = `${(30 - remaining) / 30 * 100}%`; };
   const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
-  $('#astart').onclick = () => { stopArohaSession(); phase = 0; remaining = 30; paused = false; $('#asession').hidden = false; $('#apause').textContent = 'Pause'; paintPhase(); speak(); arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000); };
+  $('#astart').onclick = () => { if (beats.enabled && beats.current !== 'none') beats.play(beats.current); stopArohaSession(); phase = 0; remaining = 30; paused = false; $('#asession').hidden = false; $('#apause').textContent = 'Pause'; paintPhase(); speak(); arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000); };
   $('#apause').onclick = () => { paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause'; if (paused && 'speechSynthesis' in window) window.speechSynthesis.pause(); else if ('speechSynthesis' in window) window.speechSynthesis.resume(); };
   $('#askip').onclick = nextPhase;
   $('#aend').onclick = () => { stopArohaSession(); $('#asession').hidden = true; };
@@ -1071,6 +1113,7 @@ window.addEventListener('hashchange', route);
   await initCloud().catch(() => {});
   if (hasPin()) lock(); else { route(); checkReminders(); }
   setInterval(checkReminders, 15000);
+  beats.init();
   setInterval(() => {
     if (applyDailyColor() && location.hash === '#/aroha' && !locked) arohaView();
   }, 60000);
