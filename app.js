@@ -1000,7 +1000,7 @@ function arohaView() {
   $('#aqread').onclick = () => {
     if (!('speechSynthesis' in window)) { toast('Read aloud is not supported in this browser.'); return; }
     window.speechSynthesis.cancel(); const q = AROHA_WHakatauki[idx];
-    const mi = new SpeechSynthesisUtterance(q.mi); mi.lang = 'mi-NZ'; mi.rate = 0.82;
+    const mi = new SpeechSynthesisUtterance(q.mi); mi.lang = 'id-ID'; mi.rate = 0.82;
     const en = new SpeechSynthesisUtterance(q.en); en.lang = 'en-NZ'; en.rate = 0.92;
     mi.onend = () => window.speechSynthesis.speak(en); window.speechSynthesis.speak(mi);
   };
