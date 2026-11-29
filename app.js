@@ -574,11 +574,11 @@ async function clientsView() {
   const ticks = Array.from({ length: MAX_CLIENTS }, (_, i) => `<i class="${i < clients.length ? 'on' : ''}"></i>`).join('');
   app.innerHTML = `<header class="hero"><h1>Case Flow</h1><div class="meter" role="img" aria-label="${clients.length} of ${MAX_CLIENTS} clients">${ticks}</div>
       <p>${clients.length} of ${MAX_CLIENTS} clients${drafts ? ` · ${drafts} draft note${drafts === 1 ? '' : 's'} to finish` : ''}</p></header>
+    <div class="actions" style="margin-bottom:1rem"><a class="btn" id="newclient" href="#/client/new">+ New client</a></div>
     ${clients.length ? `<ul class="list">${clients.map(c => { const st = stats[c.id] || { count: 0, drafts: 0 }; const sub = [c.culturalName, c.pronouns].filter(Boolean).join(' · ');
       return `<li><a class="crow" href="#/client/${c.id}"><span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span><span class="cmeta"><strong>${esc(c.name)}</strong><span>${esc(sub || (st.count + (st.count === 1 ? ' note' : ' notes')))}</span></span>${st.drafts ? `<span class="pill warn">${st.drafts} draft${st.drafts === 1 ? '' : 's'}</span>` : ''}<span class="chev" aria-hidden="true">›</span></a></li>`; }).join('')}</ul>`
-      : '<p class="empty">No clients yet. Add your first client to start taking notes.</p>'}
-    <a class="fab" href="#/client/new">+ New client</a>`;
-  $('.fab').onclick = e => { if (clients.length >= MAX_CLIENTS) { e.preventDefault(); toast('You’ve reached the 20 client limit.'); } };
+      : '<p class="empty">No clients yet. Add your first client to start taking notes.</p>'}`;
+  $('#newclient').onclick = e => { if (clients.length >= MAX_CLIENTS) { e.preventDefault(); toast('You’ve reached the 20 client limit.'); } };
 }
 
 async function clientForm(id) {
@@ -589,14 +589,11 @@ async function clientForm(id) {
   app.innerHTML = `${head(id ? 'Edit client' : 'New client', id ? `#/client/${id}` : '#/', id ? '<button class="btn small ghost danger-text" id="del" type="button">Delete</button>' : '')}
     <form id="cf" class="stack">
       <div><label for="name">Name</label><input id="name" type="text" required autocomplete="off" value="${esc(c?.name)}"></div>
-      <div><label for="cn">Cultural name or iwi (optional)</label><input id="cn" type="text" autocomplete="off" value="${esc(c?.culturalName)}"></div>
-      <div><label for="pr">Pronouns (optional)</label><input id="pr" type="text" autocomplete="off" value="${esc(c?.pronouns)}"></div>
       <div><label for="up">Usually present (fills each new note)</label><input id="up" type="text" autocomplete="off" placeholder="SW, Mum, Nana" value="${esc((c?.usualPresent ?? ['SW']).join(', '))}"></div>
-      <div><label for="nt">Background notes</label><textarea id="nt" rows="4" style="padding-right:.8rem">${esc(c?.notes)}</textarea></div>
       <button class="btn" type="submit">Save client</button></form>`;
   $('#cf').onsubmit = async e => {
     e.preventDefault();
-    const rec = { ...(c || {}), name: $('#name').value.trim(), culturalName: $('#cn').value.trim(), pronouns: $('#pr').value.trim(), notes: $('#nt').value.trim(), usualPresent: splitNames($('#up').value) };
+    const rec = { ...(c || {}), name: $('#name').value.trim(), usualPresent: splitNames($('#up').value) };
     const newId = await DB.put('clients', rec);
     location.hash = `#/client/${c ? id : newId}`;
   };
@@ -976,43 +973,15 @@ function stopArohaSession() {
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
 }
 function arohaView() {
-  const today = new Date(), idx = arohaTodayIndex(), quote = AROHA_WHakatauki[idx], moon = moonPhase(today), log = practiceState();
-  const todayKey = localDayKey(today), checked = log[todayKey] || [];
-  const weekday = (today.getDay() + 6) % 7;
-  const todayCentre = AROHA_CENTRES.find(c => c.day === new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(today));
-  app.innerHTML = `<header class="hero"><h1>Daily reflection</h1><p>A whakataukī, a moment to pause, and a simple practice for today.</p></header>
-    <section class="section card aroha-quote" aria-labelledby="aqtitle"><div class="hint">${esc(fmtD(today.getTime()))} · WHAKATAUKĪ O TE RĀ</div>
-      <h2 id="aqtitle" lang="mi">${esc(quote.mi)}</h2><p class="aroha-translation">${esc(quote.en)}</p><p>${esc(quote.note)}</p>
-      <div class="row aroha-actions"><button class="btn" id="aqnext" type="button">⟳ New whakataukī</button><button class="btn ghost" id="aqread" type="button">🔊 Read aloud</button></div>
-      <small class="hint">Whakataukī and translations can vary by iwi, context, and source. <a href="https://maoridictionary.co.nz/" target="_blank" rel="noreferrer">Te Aka Māori Dictionary</a></small></section>
-    <section class="section card"><div class="row"><div class="grow"><h2>Today’s rhythm</h2><p class="hint"><span class="day-swatch" aria-hidden="true"></span>${esc(todayCentre.day)} · ${esc(todayCentre.name)}: ${esc(todayCentre.focus)}</p></div><div class="moonbadge" aria-label="Approximate lunar phase">${'◐'}<b>${esc(moon.name)}</b><small>About ${moon.age} days into cycle · ${moon.illumination}% lit</small></div></div>
-      <p class="hint">This is a general astronomical estimate. Maramataka names and practices differ across iwi and rohe; use local knowledge for local observance.</p></section>
-    <section class="section card"><h2>Seven day pathway</h2><p class="hint">A contemporary reflection framework presented by AROHA. The centre model is a synthesis, not a universal Māori framework.</p>
-      <div class="row aroha-switch" role="group" aria-label="Pathway order"><button class="btn small ghost" data-path="up" type="button">Ascending</button><button class="btn small ghost" data-path="down" type="button">Descending</button><button class="btn small ghost active" data-path="week" type="button">This week</button></div><ol class="aroha-path" id="apath"></ol></section>
-    <section class="section card"><div class="row"><div class="grow"><h2>Practice tracker</h2><p class="hint"><b id="astreak">${streakCount(log)}</b> day streak · Tap a centre you reflected on today.</p></div></div><div class="aroha-checkins">${AROHA_CENTRES.map((c, i) => `<button class="pchip ${checked.includes(c.key) ? 'done' : ''}" data-check="${c.key}" aria-pressed="${checked.includes(c.key)}" type="button">${esc(c.day.slice(0, 3))} · ${esc(c.name)}</button>`).join('')}</div></section>
-    <section class="section card"><h2>Guided reflection</h2><p class="hint">A short, optional pause through the seven themes. Use the voice guide if it is available in your browser.</p><label class="switchrow compact"><input id="avoice" type="checkbox"><span>Guided voice</span></label><div class="row aroha-actions"><button class="btn" id="astart" type="button">◎ Start guided session</button></div>
+  const today = new Date();
+  const log = practiceState();
+  const todayKey = localDayKey(today);
+  const checked = log[todayKey] || [];
+  app.innerHTML = `<header class="hero"><h1>Daily reflection</h1><p>A short, optional pause through the seven themes.</p></header>
+    <section class="section card"><h2>Guided reflection</h2><p class="hint">A short, optional pause through the seven themes. Use the voice guide if it is available in your browser.</p><label class="switchrow compact"><input id="avoice" type="checkbox" checked><span>Guided voice</span></label><label class="switchrow compact"><input id="amusic" type="checkbox" checked><span>Meditation music</span></label><div class="row aroha-actions"><button class="btn" id="astart" type="button">◎ Start guided session</button></div>
       <div id="asession" class="aroha-session" hidden aria-live="polite"><div class="hint" id="aphase">Ready</div><h3 id="aphasename"></h3><p id="aphasedesc"></p><div class="pbar"><i id="aprogress"></i></div><div class="row"><b id="atimer">30 seconds</b><button class="btn small ghost" id="apause" type="button">Pause</button><button class="btn small ghost" id="askip" type="button">Skip phase</button><button class="btn small danger" id="aend" type="button">End session</button></div></div></section>
-    <details class="section card aroha-full"><summary>Explore the full AROHA experience</summary><p class="hint">Loads the original interactive learning resource and needs an internet connection.</p><iframe title="Full AROHA interactive learning resource" src="https://qwintzbeatz.github.io/AROHA/" loading="lazy" allow="autoplay" referrerpolicy="strict-origin-when-cross-origin"></iframe></details>
-    <p class="hint aroha-source">The reflection tools here are inspired by <a href="https://qwintzbeatz.github.io/AROHA/" target="_blank" rel="noreferrer">AROHA — The Unified Frequency Spectrum</a>. The source resource remains available above for its wider cultural, seasonal, arts, language, and learning material.</p>`;
+    <section class="section card"><div class="row"><div class="grow"><h2>Practice tracker</h2><p class="hint"><b id="astreak">${streakCount(log)}</b> day streak · Tap a centre you reflected on today.</p></div></div><div class="aroha-checkins">${AROHA_CENTRES.map((c, i) => `<button class="pchip ${checked.includes(c.key) ? 'done' : ''}" data-check="${c.key}" aria-pressed="${checked.includes(c.key)}" type="button">${esc(c.day.slice(0, 3))} · ${esc(c.name)}</button>`).join('')}</div></section>`;
 
-  const showQuote = () => { const q = AROHA_WHakatauki[idx]; $('#aqtitle').textContent = q.mi; $('#aqtitle').lang = 'mi'; $('.aroha-translation').textContent = q.en; $('#aqtitle').nextElementSibling.nextElementSibling.textContent = q.note; saveArohaQuote(idx); };
-  $('#aqnext').onclick = () => { idx = (idx + 1) % AROHA_WHakatauki.length; showQuote(); };
-  $('#aqread').onclick = () => {
-    if (!('speechSynthesis' in window)) { toast('Read aloud is not supported in this browser.'); return; }
-    window.speechSynthesis.cancel(); const q = AROHA_WHakatauki[idx];
-    const mi = new SpeechSynthesisUtterance(q.mi); mi.lang = 'mi-NZ'; mi.rate = 0.82;
-    const en = new SpeechSynthesisUtterance(q.en); en.lang = 'en-NZ'; en.rate = 0.92;
-    mi.onend = () => window.speechSynthesis.speak(en); window.speechSynthesis.speak(mi);
-  };
-  let pathMode = 'week';
-  const renderPath = () => {
-    const byKey = key => AROHA_CENTRES.find(c => c.key === key);
-    let centres = pathMode === 'week' ? [...AROHA_CENTRES.slice(weekday), ...AROHA_CENTRES.slice(0, weekday)] : AROHA_ASCENDING.map(byKey);
-    if (pathMode === 'down') centres.reverse();
-    $('#apath').innerHTML = centres.map(c => `<li style="--center-color:${c.color}"><b>${esc(c.day)} · ${esc(c.name)}</b><span>${esc(c.focus)}</span></li>`).join('');
-    $$('[data-path]').forEach(b => b.classList.toggle('active', b.dataset.path === pathMode));
-  };
-  $$('[data-path]').forEach(b => b.onclick = () => { pathMode = b.dataset.path; renderPath(); }); renderPath();
   $$('[data-check]').forEach(b => b.onclick = () => {
     const state = practiceState(), k = localDayKey(), set = new Set(state[k] || []);
     if (set.has(b.dataset.check)) set.delete(b.dataset.check); else set.add(b.dataset.check);
@@ -1020,15 +989,96 @@ function arohaView() {
     localStorage.setItem('cf_aroha_practice', JSON.stringify(state));
     const on = set.has(b.dataset.check); b.classList.toggle('done', on); b.setAttribute('aria-pressed', String(on)); $('#astreak').textContent = streakCount(state);
   });
+
+  /* ---- meditation music (one track per weekday) ---- */
+  const MUSIC_BY_DAY = {
+    Monday:    'audio/monday.mp3',
+    Tuesday:   'audio/tuesday.mp3',
+    Wednesday: 'audio/wednesday.mp3',
+    Thursday:  'audio/thursday.mp3',
+    Friday:    'audio/friday.mp3',
+    Saturday:  'audio/saturday.mp3',
+    Sunday:    'audio/sunday.mp3',
+  };
+  let music = null, musicFallback = null;
+  const stopMusic = () => {
+    if (music) {
+      try { music.pause(); } catch { /* ignore */ }
+      try { music.currentTime = 0; } catch { /* ignore */ }
+      music = null;
+    }
+    if (musicFallback) {
+      try { musicFallback.master.gain.setTargetAtTime(0, musicFallback.ctx.currentTime, 0.6); } catch { /* ignore */ }
+      const m = musicFallback; musicFallback = null;
+      setTimeout(() => { try { m.ctx.close(); } catch { /* ignore */ } }, 2000);
+    }
+  };
+  const startFallbackPad = () => {
+    if (musicFallback) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    const master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
+    const freqs = [220, 261.63, 329.63, 392.0, 493.88];
+    const oscs = freqs.map((f, i) => {
+      const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = f;
+      const g = ctx.createGain(); g.gain.value = 0.06 / (i + 1);
+      const lfo = ctx.createOscillator(); lfo.frequency.value = 0.05 + i * 0.017;
+      const lfoGain = ctx.createGain(); lfoGain.gain.value = 0.03 / (i + 1);
+      lfo.connect(lfoGain); lfoGain.connect(g.gain);
+      o.connect(g); g.connect(master); o.start(); lfo.start();
+      return { o, lfo };
+    });
+    master.gain.setTargetAtTime(0.5, ctx.currentTime, 2.5);
+    musicFallback = { ctx, master, oscs };
+  };
+  const startMusic = () => {
+    if (music || musicFallback) return;
+    const dayName = new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(new Date());
+    const src = MUSIC_BY_DAY[dayName] || 'audio/meditation.mp3';
+    console.log('[music] starting', dayName, '→', src);
+    const audio = new Audio(src);
+    audio.loop = true; audio.volume = 0.5;
+    audio.addEventListener('canplaythrough', () => {
+      console.log('[music] canplaythrough, calling play()');
+      music = audio;
+      audio.play().then(() => console.log('[music] play() resolved')).catch(err => {
+        console.error('[music] play() rejected:', err.name, err.message);
+        startFallbackPad();
+      });
+    }, { once: true });
+    audio.addEventListener('error', () => {
+      console.error('[music] load error:', audio.src, 'code=', audio.error?.code, audio.error?.message);
+      startFallbackPad();
+    }, { once: true });
+    audio.addEventListener('playing', () => console.log('[music] actually playing now'));
+    audio.load();
+  };
+  const setMusicPaused = paused => {
+    if (music) { try { paused ? music.pause() : music.play().catch(() => {}); } catch { /* ignore */ } }
+    if (musicFallback) { try { paused ? musicFallback.ctx.suspend() : musicFallback.ctx.resume(); } catch { /* ignore */ } }
+  };
+
   let phase = 0, remaining = 30, paused = false;
   const sessionCentres = AROHA_ASCENDING.map(key => AROHA_CENTRES.find(c => c.key === key));
   const speak = () => { if (!$('#avoice').checked || !('speechSynthesis' in window)) return; window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(`${sessionCentres[phase].name}. ${sessionCentres[phase].focus}`); u.lang = 'en-NZ'; window.speechSynthesis.speak(u); };
   const paintPhase = () => { $('#aphase').textContent = `Phase ${phase + 1} of ${sessionCentres.length}`; $('#aphasename').textContent = sessionCentres[phase].name; $('#aphasedesc').textContent = sessionCentres[phase].focus; $('#atimer').textContent = `${remaining} seconds`; $('#aprogress').style.width = `${(30 - remaining) / 30 * 100}%`; };
-  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
-  $('#astart').onclick = () => { stopArohaSession(); phase = 0; remaining = 30; paused = false; $('#asession').hidden = false; $('#apause').textContent = 'Pause'; paintPhase(); speak(); arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000); };
-  $('#apause').onclick = () => { paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause'; if (paused && 'speechSynthesis' in window) window.speechSynthesis.pause(); else if ('speechSynthesis' in window) window.speechSynthesis.resume(); };
+  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); stopMusic(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
+  $('#astart').onclick = () => {
+    stopArohaSession(); phase = 0; remaining = 30; paused = false;
+    $('#asession').hidden = false; $('#apause').textContent = 'Pause';
+    if ($('#amusic').checked) startMusic();
+    paintPhase(); speak();
+    arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000);
+  };
+  $('#apause').onclick = () => {
+    paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause';
+    if ('speechSynthesis' in window) paused ? window.speechSynthesis.pause() : window.speechSynthesis.resume();
+    setMusicPaused(paused);
+  };
   $('#askip').onclick = nextPhase;
-  $('#aend').onclick = () => { stopArohaSession(); $('#asession').hidden = true; };
+  $('#aend').onclick = () => { stopArohaSession(); stopMusic(); $('#asession').hidden = true; };
+  $('#amusic').onchange = e => { if (e.target.checked && !$('#asession').hidden) startMusic(); else if (!e.target.checked) stopMusic(); };
 }
 
 /* ================= Router ================= */
