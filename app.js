@@ -462,7 +462,7 @@ async function checkReminders() {
     } else r.done = true;
     await DB.put('reminders', r); changed = true;
   }
-  if (changed && !locked && location.hash === '#/reminders') route();
+  if (changed && !locked && ['#/reminders', '#/today', '#/aroha'].includes(location.hash)) route();
 }
 function icsText(r) {
   const z = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
@@ -572,7 +572,7 @@ async function clientsView() {
     st.count++; if (c.done < c.total) { st.drafts++; drafts++; }
   }
   const ticks = Array.from({ length: MAX_CLIENTS }, (_, i) => `<i class="${i < clients.length ? 'on' : ''}"></i>`).join('');
-  app.innerHTML = `<header class="hero"><h1>Case Flow</h1><div class="meter" role="img" aria-label="${clients.length} of ${MAX_CLIENTS} clients">${ticks}</div>
+  app.innerHTML = `<header class="hero"><h1>Case Flow Pro</h1><div class="meter" role="img" aria-label="${clients.length} of ${MAX_CLIENTS} clients">${ticks}</div>
       <p>${clients.length} of ${MAX_CLIENTS} clients${drafts ? ` · ${drafts} draft note${drafts === 1 ? '' : 's'} to finish` : ''}</p></header>
     <div class="actions" style="margin-bottom:1rem"><a class="btn" id="newclient" href="#/client/new">+ New client</a></div>
     ${clients.length ? `<ul class="list">${clients.map(c => { const st = stats[c.id] || { count: 0, drafts: 0 }; const sub = [c.culturalName, c.pronouns].filter(Boolean).join(' · ');
@@ -834,8 +834,14 @@ async function settingsView() {
       : '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Sign in on each device to sync notes and reminders. Your existing device data will be merged into this account on first sync.</p><label for="cloudemail">Email</label><input id="cloudemail" type="email" autocomplete="email"><label for="cloudpass" style="margin-top:.6rem">Password</label><input id="cloudpass" type="password" autocomplete="current-password"><div class="actions"><button class="btn" id="cloudlogin" type="button">Sign in</button><button class="btn ghost" id="cloudsignup" type="button">Create account</button></div><p class="hint" id="cloudstatus" role="status"></p></section>';
   app.innerHTML = `<header class="hero"><h1>Settings</h1></header>
     <section class="section card"><h2 style="margin-top:0">Appearance</h2>
-      <p class="hint">Choose the look that feels comfortable. Your choice is saved on this device; the accent color follows AROHA’s centre for the current weekday.</p>
+      <p class="hint">Choose the look that feels comfortable. Your choice is saved on this device; pick a theme below, or leave it on Auto to change with the weekday.</p>
       <label class="switchrow compact theme-switch"><input id="themeToggle" type="checkbox" role="switch" aria-label="Use light appearance" ${isLight ? 'checked' : ''}><span>Light appearance <small id="themeName">${isLight ? 'On' : 'Off · dark appearance active'}</small></span></label></section>
+    <section class="section card"><h2 style="margin-top:0">Theme</h2>
+      <p class="hint">Choose one of the seven themes, or Auto to change it each day.</p>
+      <div id="themegrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:.6rem;margin-top:.6rem">
+        <button type="button" data-pick="auto" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><span style="display:flex;align-items:center;justify-content:center;height:72px;border-radius:10px;background:linear-gradient(135deg,${AROHA_CENTRES.map(c => c.color).join(',')});font-weight:600;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.6)">Auto</span><small style="display:block;padding:.25rem .1rem">Changes daily</small></button>
+        ${AROHA_CENTRES.map(c => `<button type="button" data-pick="${c.key}" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><img src="https://qwintzbeatz.github.io/AROHA/${c.gif}" alt="" loading="lazy" style="display:block;width:100%;height:72px;object-fit:cover;border-radius:10px"><small style="display:block;padding:.25rem .1rem">${esc(c.day)} · ${esc(c.name.replace('Third eye · ', ''))}</small></button>`).join('')}
+      </div></section>
     <section class="section card"><h2 style="margin-top:0">Screen lock</h2>
       <p class="hint">${hasPin() ? 'A PIN is set. Case Flow locks after a minute in the background.' : 'Add a PIN so nobody can open your notes if they pick up your phone. It’s a screen lock, not encryption.'}</p>
       <button class="btn ghost" id="setpin" type="button">${hasPin() ? 'Change PIN' : 'Set a PIN'}</button>
@@ -852,6 +858,19 @@ async function settingsView() {
       <p class="hint">${cloudUser ? 'Cloud sync keeps clients, notes, and reminders in your account. A separate export is still useful as a backup.' : 'Your data lives only on this device. If you clear browser data or change phones it’s gone, so export a backup regularly.'} The backup file is not encrypted, so store it somewhere private.</p>
       <button class="btn ghost" id="export" type="button">Export backup</button>
       <button class="btn ghost" id="import" type="button">Restore from backup</button><input id="file" type="file" accept="application/json,.json" hidden></section>`;
+  const paintThemePick = () => {
+    const cur = localStorage.getItem('cf_day_theme') || 'auto';
+    $$('#themegrid [data-pick]').forEach(b => {
+      const on = b.dataset.pick === cur, c = AROHA_CENTRES.find(x => x.key === b.dataset.pick);
+      b.setAttribute('aria-pressed', String(on));
+      b.style.borderColor = on ? (c ? c.color : 'var(--day-color, currentColor)') : 'transparent';
+    });
+  };
+  $$('#themegrid [data-pick]').forEach(b => b.onclick = () => {
+    if (b.dataset.pick === 'auto') localStorage.removeItem('cf_day_theme'); else localStorage.setItem('cf_day_theme', b.dataset.pick);
+    applyDailyColor(); paintThemePick(); toast(b.dataset.pick === 'auto' ? 'Theme will change daily.' : 'Theme saved.');
+  });
+  paintThemePick();
   $('#themeToggle').onchange = e => {
     const selected = applyTheme(e.target.checked ? 'light' : 'dark');
     localStorage.setItem('cf_theme', selected);
@@ -890,7 +909,7 @@ async function settingsView() {
   }
   $('#savemail').onclick = () => { localStorage.setItem('cf_email', $('#mail').value.trim()); toast('Email saved.'); };
   $('#export').onclick = async () => {
-    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), reflection: { practice: practiceState(), quote: localStorage.getItem('cf_aroha_quote') } };
+    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), reflection: { quote: localStorage.getItem('cf_aroha_quote') } };
     download(`case-flow-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data), 'application/json');
   };
   $('#import').onclick = () => $('#file').click();
@@ -901,7 +920,6 @@ async function settingsView() {
       if (d.app !== 'case-flow' || !Array.isArray(d.clients)) throw new Error('bad');
       if (!await confirmBox('Replace everything in Case Flow with this backup?', 'Replace')) return;
       for (const s of ['clients', 'notes', 'reminders']) { await DB.clear(s); for (const o of d[s] || []) await DB.put(s, o); }
-      if (d.reflection?.practice) localStorage.setItem('cf_aroha_practice', JSON.stringify(d.reflection.practice)); else localStorage.removeItem('cf_aroha_practice');
       if (d.reflection?.quote) localStorage.setItem('cf_aroha_quote', d.reflection.quote); else localStorage.removeItem('cf_aroha_quote');
       toast('Backup restored.'); location.hash = '#/';
     } catch { toast('That file isn’t a Case Flow backup.'); }
@@ -927,10 +945,10 @@ const AROHA_CENTRES = [
   { key: 'root', day: 'Saturday', name: 'Foundation', color: '#b8443a', gif: 'meditation_loop.gif', focus: 'Grounding, safety, and the things that help us feel steady.' },
   { key: 'crown', day: 'Sunday', name: 'Crown', color: '#8a5aa8', gif: 'lavender_loop.gif', focus: 'Purpose, belonging, and connection to something larger.' },
 ];
-const AROHA_ASCENDING = ['root', 'sacral', 'solar', 'heart', 'throat', 'eye', 'crown'];
 function applyDailyColor() {
   const dayName = new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(new Date());
-  const centre = AROHA_CENTRES.find(c => c.day === dayName);
+  const chosen = localStorage.getItem('cf_day_theme');
+  const centre = AROHA_CENTRES.find(c => c.key === chosen) || AROHA_CENTRES.find(c => c.day === dayName);
   if (!centre) return false;
   const root = document.documentElement, changed = root.dataset.dayColor !== centre.key;
   root.dataset.dayColor = centre.key;
@@ -939,7 +957,6 @@ function applyDailyColor() {
   return changed;
 }
 applyDailyColor();
-let arohaSessionTimer = null;
 function localDayKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
@@ -952,133 +969,65 @@ function arohaTodayIndex() {
   const day = Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime() / 86400000);
   return ((day % AROHA_WHakatauki.length) + AROHA_WHakatauki.length) % AROHA_WHakatauki.length;
 }
-function saveArohaQuote(index) { localStorage.setItem('cf_aroha_quote', JSON.stringify({ date: localDayKey(), index })); }
-function moonPhase(date = new Date()) {
-  const cycle = 29.530588853;
-  const age = ((date.getTime() - Date.UTC(2000, 0, 6, 18, 14)) / 86400000 % cycle + cycle) % cycle;
-  const names = ['New moon', 'Waxing crescent', 'First quarter', 'Waxing gibbous', 'Full moon', 'Waning gibbous', 'Last quarter', 'Waning crescent'];
-  const index = Math.round(age / cycle * 8) % 8;
-  return { name: names[index], age: Math.round(age), illumination: Math.round((1 - Math.cos(2 * Math.PI * age / cycle)) / 2 * 100) };
+/* ================= Today ================= */
+const FOLLOW_UP_DAYS = 14;   // a client with no note for this long shows under "To follow up"
+const LIST_LIMIT = 8;
+function agoText(ms) {
+  const d = Math.floor((Date.now() - ms) / 86400000);
+  return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d < 14 ? `${d} days ago` : `${Math.floor(d / 7)} weeks ago`;
 }
-function practiceState() {
-  try { return JSON.parse(localStorage.getItem('cf_aroha_practice') || '{}') || {}; } catch { return {}; }
-}
-function streakCount(log, today = new Date()) {
-  let count = 0, cursor = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  while ((log[localDayKey(cursor)] || []).length) { count++; cursor.setDate(cursor.getDate() - 1); }
-  return count;
-}
-function stopArohaSession() {
-  clearInterval(arohaSessionTimer); arohaSessionTimer = null;
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-}
-function arohaView() {
-  const today = new Date();
-  const log = practiceState();
-  const todayKey = localDayKey(today);
-  const checked = log[todayKey] || [];
-  app.innerHTML = `<header class="hero"><h1>Daily reflection</h1><p>A short, optional pause through the seven themes.</p></header>
-    <section class="section card"><h2>Guided reflection</h2><p class="hint">A short, optional pause through the seven themes. Use the voice guide if it is available in your browser.</p><label class="switchrow compact"><input id="avoice" type="checkbox" checked><span>Guided voice</span></label><label class="switchrow compact"><input id="amusic" type="checkbox" checked><span>Meditation music</span></label><div class="row aroha-actions"><button class="btn" id="astart" type="button">◎ Start guided session</button></div>
-      <div id="asession" class="aroha-session" hidden aria-live="polite"><div class="hint" id="aphase">Ready</div><h3 id="aphasename"></h3><p id="aphasedesc"></p><div class="pbar"><i id="aprogress"></i></div><div class="row"><b id="atimer">30 seconds</b><button class="btn small ghost" id="apause" type="button">Pause</button><button class="btn small ghost" id="askip" type="button">Skip phase</button><button class="btn small danger" id="aend" type="button">End session</button></div></div></section>
-    <section class="section card"><div class="row"><div class="grow"><h2>Practice tracker</h2><p class="hint"><b id="astreak">${streakCount(log)}</b> day streak · Tap a centre you reflected on today.</p></div></div><div class="aroha-checkins">${AROHA_CENTRES.map((c, i) => `<button class="pchip ${checked.includes(c.key) ? 'done' : ''}" data-check="${c.key}" aria-pressed="${checked.includes(c.key)}" type="button">${esc(c.day.slice(0, 3))} · ${esc(c.name)}</button>`).join('')}</div></section>`;
+async function todayView() {
+  const now = new Date(), nowMs = now.getTime();
+  const startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(), endMs = startMs + 86400000;
+  const [clients, notes, reminders] = await Promise.all([DB.all('clients'), DB.all('notes'), DB.all('reminders')]);
+  const byId = Object.fromEntries(clients.map(c => [c.id, c]));
 
-  $$('[data-check]').forEach(b => b.onclick = () => {
-    const state = practiceState(), k = localDayKey(), set = new Set(state[k] || []);
-    if (set.has(b.dataset.check)) set.delete(b.dataset.check); else set.add(b.dataset.check);
-    if (set.size) state[k] = [...set]; else delete state[k];
-    localStorage.setItem('cf_aroha_practice', JSON.stringify(state));
-    const on = set.has(b.dataset.check); b.classList.toggle('done', on); b.setAttribute('aria-pressed', String(on)); $('#astreak').textContent = streakCount(state);
-  });
+  const due = reminders
+    .filter(r => (!r.done && r.time < endMs) || (r.done && r.time >= startMs && r.time < endMs))
+    .sort((a, b) => (a.done - b.done) || (a.time - b.time));
 
-  /* ---- meditation music (one track per weekday) ---- */
-  const MUSIC_BY_DAY = {
-    Monday:    'audio/monday.mp3',
-    Tuesday:   'audio/tuesday.mp3',
-    Wednesday: 'audio/wednesday.mp3',
-    Thursday:  'audio/thursday.mp3',
-    Friday:    'audio/friday.mp3',
-    Saturday:  'audio/saturday.mp3',
-    Sunday:    'audio/sunday.mp3',
-  };
-  let music = null, musicFallback = null;
-  const stopMusic = () => {
-    if (music) {
-      try { music.pause(); } catch { /* ignore */ }
-      try { music.currentTime = 0; } catch { /* ignore */ }
-      music = null;
-    }
-    if (musicFallback) {
-      try { musicFallback.master.gain.setTargetAtTime(0, musicFallback.ctx.currentTime, 0.6); } catch { /* ignore */ }
-      const m = musicFallback; musicFallback = null;
-      setTimeout(() => { try { m.ctx.close(); } catch { /* ignore */ } }, 2000);
-    }
-  };
-  const startFallbackPad = () => {
-    if (musicFallback) return;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    const ctx = new AC();
-    const master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
-    const freqs = [220, 261.63, 329.63, 392.0, 493.88];
-    const oscs = freqs.map((f, i) => {
-      const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = f;
-      const g = ctx.createGain(); g.gain.value = 0.06 / (i + 1);
-      const lfo = ctx.createOscillator(); lfo.frequency.value = 0.05 + i * 0.017;
-      const lfoGain = ctx.createGain(); lfoGain.gain.value = 0.03 / (i + 1);
-      lfo.connect(lfoGain); lfoGain.connect(g.gain);
-      o.connect(g); g.connect(master); o.start(); lfo.start();
-      return { o, lfo };
-    });
-    master.gain.setTargetAtTime(0.5, ctx.currentTime, 2.5);
-    musicFallback = { ctx, master, oscs };
-  };
-  const startMusic = () => {
-    if (music || musicFallback) return;
-    const dayName = new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(new Date());
-    const src = MUSIC_BY_DAY[dayName] || 'audio/meditation.mp3';
-    console.log('[music] starting', dayName, '→', src);
-    const audio = new Audio(src);
-    audio.loop = true; audio.volume = 0.5;
-    audio.addEventListener('canplaythrough', () => {
-      console.log('[music] canplaythrough, calling play()');
-      music = audio;
-      audio.play().then(() => console.log('[music] play() resolved')).catch(err => {
-        console.error('[music] play() rejected:', err.name, err.message);
-        startFallbackPad();
-      });
-    }, { once: true });
-    audio.addEventListener('error', () => {
-      console.error('[music] load error:', audio.src, 'code=', audio.error?.code, audio.error?.message);
-      startFallbackPad();
-    }, { once: true });
-    audio.addEventListener('playing', () => console.log('[music] actually playing now'));
-    audio.load();
-  };
-  const setMusicPaused = paused => {
-    if (music) { try { paused ? music.pause() : music.play().catch(() => {}); } catch { /* ignore */ } }
-    if (musicFallback) { try { paused ? musicFallback.ctx.suspend() : musicFallback.ctx.resume(); } catch { /* ignore */ } }
-  };
+  const drafts = notes
+    .filter(n => byId[n.clientId] && completion(n).done < completion(n).total)
+    .sort((a, b) => b.dateTime - a.dateTime);
 
-  let phase = 0, remaining = 30, paused = false;
-  const sessionCentres = AROHA_ASCENDING.map(key => AROHA_CENTRES.find(c => c.key === key));
-  const speak = () => { if (!$('#avoice').checked || !('speechSynthesis' in window)) return; window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(`${sessionCentres[phase].name}. ${sessionCentres[phase].focus}`); u.lang = 'en-NZ'; window.speechSynthesis.speak(u); };
-  const paintPhase = () => { $('#aphase').textContent = `Phase ${phase + 1} of ${sessionCentres.length}`; $('#aphasename').textContent = sessionCentres[phase].name; $('#aphasedesc').textContent = sessionCentres[phase].focus; $('#atimer').textContent = `${remaining} seconds`; $('#aprogress').style.width = `${(30 - remaining) / 30 * 100}%`; };
-  const nextPhase = () => { phase++; remaining = 30; if (phase >= sessionCentres.length) { stopArohaSession(); stopMusic(); $('#asession').hidden = true; toast('Guided reflection complete.'); return; } paintPhase(); speak(); };
-  $('#astart').onclick = () => {
-    stopArohaSession(); phase = 0; remaining = 30; paused = false;
-    $('#asession').hidden = false; $('#apause').textContent = 'Pause';
-    if ($('#amusic').checked) startMusic();
-    paintPhase(); speak();
-    arohaSessionTimer = setInterval(() => { if (paused) return; remaining--; if (remaining <= 0) nextPhase(); else paintPhase(); }, 1000);
-  };
-  $('#apause').onclick = () => {
-    paused = !paused; $('#apause').textContent = paused ? 'Resume' : 'Pause';
-    if ('speechSynthesis' in window) paused ? window.speechSynthesis.pause() : window.speechSynthesis.resume();
-    setMusicPaused(paused);
-  };
-  $('#askip').onclick = nextPhase;
-  $('#aend').onclick = () => { stopArohaSession(); stopMusic(); $('#asession').hidden = true; };
-  $('#amusic').onchange = e => { if (e.target.checked && !$('#asession').hidden) startMusic(); else if (!e.target.checked) stopMusic(); };
+  const lastNote = {};
+  for (const n of notes) if (!lastNote[n.clientId] || n.dateTime > lastNote[n.clientId]) lastNote[n.clientId] = n.dateTime;
+  const follow = clients
+    .filter(c => !lastNote[c.id] || nowMs - lastNote[c.id] > FOLLOW_UP_DAYS * 86400000)
+    .sort((a, b) => (lastNote[a.id] ? 0 : 1) - (lastNote[b.id] ? 0 : 1) || (lastNote[a.id] || 0) - (lastNote[b.id] || 0) || a.name.localeCompare(b.name));
+
+  const q = AROHA_WHakatauki[arohaTodayIndex()];
+  const more = (total, noun) => total > LIST_LIMIT ? `<p class="hint">+ ${total - LIST_LIMIT} more ${noun}</p>` : '';
+  const head2 = (title, n) => `<h2>${title}${n ? ` <span class="pill warn">${n}</span>` : ''}</h2>`;
+
+  const remRows = due.map(r => {
+    const c = byId[r.clientId];
+    const when = r.time < startMs ? fmtDT(r.time) : new Date(r.time).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' });
+    const href = c ? `#/client/${c.id}` : '#/reminders';
+    return `<li class="row ${r.done ? '' : 'live'}"><a class="grow" href="${href}" style="color:inherit;text-decoration:none"><b>${esc(r.title)}</b><span>${when}${r.repeatDaily ? ' · daily' : ''}${r.done ? ' · alerted' : r.time < startMs ? ' · overdue' : ''}<br>${esc(c ? c.name : 'General')}</span></a></li>`;
+  }).join('');
+
+  const draftRows = drafts.slice(0, LIST_LIMIT).map(n => {
+    const first = String(n.general || n.presentingNeed || n.korero || '').split(/\r?\n/).find(Boolean) || '';
+    return `<li><a href="#/note/${n.clientId}/${n.id}"><div class="ntop"><span class="when">${esc(byId[n.clientId].name)} · ${fmtD(n.dateTime)}</span>${pill(n)}</div><span class="snip">${esc(first || '(empty note)')}</span></a></li>`;
+  }).join('');
+
+  const followRows = follow.slice(0, LIST_LIMIT).map(c => {
+    const sub = lastNote[c.id] ? `Last note ${agoText(lastNote[c.id])}` : 'No notes yet';
+    return `<li><a class="crow" href="#/client/${c.id}"><span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span><span class="cmeta"><strong>${esc(c.name)}</strong><span>${sub}</span></span></a></li>`;
+  }).join('');
+
+  const allClear = !due.length && !drafts.length && !follow.length;
+  app.innerHTML = `<header class="hero"><h1>Today</h1><p>${now.toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long' })}</p></header>
+    <section class="section card"><p><strong>${esc(q.mi)}</strong></p><p>${esc(q.en)}</p><p class="hint">${esc(q.note)}</p></section>
+    ${allClear ? '<p class="empty">All clear. Nothing due, no drafts, and no one waiting on a follow-up.</p>' : ''}
+    <section class="section">${head2('Reminders due', due.filter(r => !r.done).length)}
+      ${due.length ? `<ul class="list">${remRows}</ul>` : '<p class="empty">Nothing due today.</p>'}</section>
+    <section class="section">${head2('Notes to finish', drafts.length)}
+      ${drafts.length ? `<ul class="list">${draftRows}</ul>${more(drafts.length, 'notes')}` : '<p class="empty">No draft notes.</p>'}</section>
+    <section class="section">${head2('To follow up', follow.length)}
+      <p class="hint">Clients with no note in the last ${FOLLOW_UP_DAYS} days.</p>
+      ${follow.length ? `<ul class="list">${followRows}</ul>${more(follow.length, 'clients')}` : '<p class="empty">Everyone has been seen recently.</p>'}</section>`;
 }
 
 /* ================= Router ================= */
@@ -1089,19 +1038,18 @@ const routes = [
   [/^#\/client\/(\d+)\/edit$/, m => clientForm(+m[1])],
   [/^#\/note\/(\d+)\/(new|\d+)$/, m => noteForm(+m[1], m[2] === 'new' ? null : +m[2])],
   [/^#\/reminders$/, () => remindersView()],
-  [/^#\/aroha$/, () => arohaView()],
+  [/^#\/(?:today|aroha)$/, () => todayView()],
   [/^#\/settings$/, () => settingsView()],
 ];
 async function route() {
   if (locked) return;
   if (leaveNote) { const f = leaveNote; leaveNote = null; await f(); }
   applyDailyColor();
-  if (!location.hash.startsWith('#/aroha')) stopArohaSession();
   stopDictation();
   const h = location.hash || '#/';
   for (const [re, fn] of routes) { const m = h.match(re); if (m) { await fn(m); break; } }
-  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : h.startsWith('#/aroha') ? 'aroha' : 'clients';
-  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
+  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : (h.startsWith('#/today') || h.startsWith('#/aroha')) ? 'today' : 'clients';
+  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab || (tab === 'today' && a.dataset.tab === 'aroha')));
   app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter');
   window.scrollTo(0, 0);
 }
@@ -1122,6 +1070,7 @@ window.addEventListener('hashchange', route);
   if (hasPin()) lock(); else { route(); checkReminders(); }
   setInterval(checkReminders, 15000);
   setInterval(() => {
-    if (applyDailyColor() && location.hash === '#/aroha' && !locked) arohaView();
+    applyDailyColor();
+    if (!locked && ['#/today', '#/aroha'].includes(location.hash) && !$('dialog[open]')) todayView();
   }, 60000);
 })();
