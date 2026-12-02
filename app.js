@@ -50,6 +50,31 @@ const appendText = (a, b) => {
 const splitNames = str => { const out = []; for (const x of String(str || '').split(',').map(v => v.trim()).filter(Boolean)) if (!out.some(o => o.toLowerCase() === x.toLowerCase())) out.push(x); return out; };
 const toDateInput = ms => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 const fmtD = ms => new Date(ms).toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+/* Cue each time a bullet is created */
+let cueCtx, cueTimer;
+function bulletCue(ta, added) {
+  // 1. Visual: flash the box and show the running count
+  ta.classList.remove('bullet-flash'); void ta.offsetWidth; ta.classList.add('bullet-flash');
+  ta.scrollTop = ta.scrollHeight;
+  const total = ta.value.split('\n').filter(l => l.trim()).length;
+  let el = $('#bulletcue');
+  if (!el) { el = document.createElement('div'); el.id = 'bulletcue'; el.setAttribute('aria-live', 'polite'); document.body.appendChild(el); }
+  el.textContent = `• Bullet ${total}`;
+  el.classList.add('show'); clearTimeout(cueTimer);
+  cueTimer = setTimeout(() => el.classList.remove('show'), 1300);
+  // 2. Haptic
+  if (navigator.vibrate) navigator.vibrate(added > 1 ? [18, 40, 18] : 18);
+  // 3. Soft tick (can be switched off in Settings)
+  if (localStorage.getItem('cf_bullet_sound') === '0') return;
+  try {
+    cueCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (cueCtx.state === 'suspended') cueCtx.resume();
+    const o = cueCtx.createOscillator(), g = cueCtx.createGain(), t = cueCtx.currentTime;
+    o.type = 'sine'; o.frequency.setValueAtTime(1100, t); o.frequency.exponentialRampToValueAtTime(1500, t + 0.06);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.07, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+    o.connect(g); g.connect(cueCtx.destination); o.start(t); o.stop(t + 0.14);
+  } catch { /* ignore */ }
+}
 /** Adds dictated text. In bullet boxes, saying "next point" starts a new line. */
 function addSpoken(ta, text) {
   const t = (text || '').trim(); if (!t) return;
@@ -60,6 +85,7 @@ function addSpoken(ta, text) {
     notify(); return;
   }
   // every pause in your speech becomes its own bullet
+  let added = 0;
   for (const part of t.split(BULLET_RE)) {
     for (const sent of part.replace(/([.!?])\s+/g, '$1\u0001').split('\u0001')) {
       for (let p of breakLong(sent.trim())) {
@@ -67,9 +93,11 @@ function addSpoken(ta, text) {
         if (p.length < 2) continue;
         p = polish ? professionalise(p) : p.charAt(0).toUpperCase() + p.slice(1);
         ta.value = ta.value.trim() ? ta.value.replace(/\s+$/, '') + '\n' + p : p;
+        added++;
       }
     }
   }
+  if (added) bulletCue(ta, added);
   notify();
 }
 
@@ -842,6 +870,8 @@ async function settingsView() {
         <button type="button" data-pick="auto" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><span style="display:flex;align-items:center;justify-content:center;height:72px;border-radius:10px;background:linear-gradient(135deg,${AROHA_CENTRES.map(c => c.color).join(',')});font-weight:600;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.6)">Auto</span><small style="display:block;padding:.25rem .1rem">Changes daily</small></button>
         ${AROHA_CENTRES.map(c => `<button type="button" data-pick="${c.key}" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><img src="https://qwintzbeatz.github.io/AROHA/${c.gif}" alt="" loading="lazy" style="display:block;width:100%;height:72px;object-fit:cover;border-radius:10px"><small style="display:block;padding:.25rem .1rem">${esc(c.day)} · ${esc(c.name.replace('Third eye · ', ''))}</small></button>`).join('')}
       </div></section>
+          <section class="section card"><h2 style="margin-top:0">Dictation</h2>
+      <label class="switchrow compact"><input id="bulletSound" type="checkbox" ${localStorage.getItem('cf_bullet_sound') === '0' ? '' : 'checked'}><span>Tick sound when a bullet is added</span></label></section>
     <section class="section card"><h2 style="margin-top:0">Screen lock</h2>
       <p class="hint">${hasPin() ? 'A PIN is set. Case Flow locks after a minute in the background.' : 'Add a PIN so nobody can open your notes if they pick up your phone. It’s a screen lock, not encryption.'}</p>
       <button class="btn ghost" id="setpin" type="button">${hasPin() ? 'Change PIN' : 'Set a PIN'}</button>
@@ -871,6 +901,7 @@ async function settingsView() {
     applyDailyColor(); paintThemePick(); toast(b.dataset.pick === 'auto' ? 'Theme will change daily.' : 'Theme saved.');
   });
   paintThemePick();
+  $('#bulletSound').onchange = e => localStorage.setItem('cf_bullet_sound', e.target.checked ? '1' : '0');
   $('#themeToggle').onchange = e => {
     const selected = applyTheme(e.target.checked ? 'light' : 'dark');
     localStorage.setItem('cf_theme', selected);

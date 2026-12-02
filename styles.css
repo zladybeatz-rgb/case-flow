@@ -463,3 +463,18 @@ html[data-theme="light"] dialog::backdrop { background: rgba(24,22,20,.38); }
 html[data-theme="light"] #toast { background: #22212a; color: #fffdf8; }
 html[data-theme="light"] .theme-switch { background: color-mix(in srgb, var(--day-color) 12%, var(--surface)); }
 .day-swatch { display: inline-block; width: .7rem; height: .7rem; margin: 0 .45rem .02rem 0; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 4px color-mix(in srgb, var(--brand) 15%, transparent); }
+/* Bullet-created cue */
+@keyframes bulletflash {
+  from { box-shadow: 0 0 0 4px color-mix(in srgb, var(--brand) 65%, transparent); border-color: var(--brand); }
+  to   { box-shadow: 0 0 0 0 transparent; }
+}
+textarea.bullet-flash { animation: bulletflash .7s ease-out; }
+#bulletcue {
+  position: fixed; top: calc(3.4rem + env(safe-area-inset-top)); left: 50%;
+  transform: translate(-50%, -6px); z-index: 70; pointer-events: none; opacity: 0;
+  background: var(--surface); color: var(--brand); border: 1.5px solid var(--brand);
+  padding: .35rem .9rem; border-radius: 999px; font: 700 .9rem var(--sans);
+  box-shadow: var(--shadow); transition: opacity .15s, transform .15s;
+}
+#bulletcue.show { opacity: 1; transform: translate(-50%, 0); }
+@media (prefers-reduced-motion: reduce) { textarea.bullet-flash { animation: none; } #bulletcue { transition: none; } }
