@@ -53,7 +53,6 @@ const fmtD = ms => new Date(ms).toLocaleDateString('en-NZ', { weekday: 'short', 
 /* Cue each time a bullet is created */
 let cueCtx, cueTimer;
 function bulletCue(ta, added) {
-  // 1. Visual: flash the box and show the running count
   ta.classList.remove('bullet-flash'); void ta.offsetWidth; ta.classList.add('bullet-flash');
   ta.scrollTop = ta.scrollHeight;
   const total = ta.value.split('\n').filter(l => l.trim()).length;
@@ -62,9 +61,7 @@ function bulletCue(ta, added) {
   el.textContent = `• Bullet ${total}`;
   el.classList.add('show'); clearTimeout(cueTimer);
   cueTimer = setTimeout(() => el.classList.remove('show'), 1300);
-  // 2. Haptic
   if (navigator.vibrate) navigator.vibrate(added > 1 ? [18, 40, 18] : 18);
-  // 3. Soft tick (can be switched off in Settings)
   if (localStorage.getItem('cf_bullet_sound') === '0') return;
   try {
     cueCtx ||= new (window.AudioContext || window.webkitAudioContext)();
@@ -75,7 +72,6 @@ function bulletCue(ta, added) {
     o.connect(g); g.connect(cueCtx.destination); o.start(t); o.stop(t + 0.14);
   } catch { /* ignore */ }
 }
-/** Adds dictated text. In bullet boxes, saying "next point" starts a new line. */
 function addSpoken(ta, text) {
   const t = (text || '').trim(); if (!t) return;
   const notify = () => ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -84,7 +80,6 @@ function addSpoken(ta, text) {
     ta.value = ta.value.trim() ? appendText(ta.value, t) : (polish ? professionalise(t) : t.charAt(0).toUpperCase() + t.slice(1));
     notify(); return;
   }
-  // every pause in your speech becomes its own bullet
   let added = 0;
   for (const part of t.split(BULLET_RE)) {
     for (const sent of part.replace(/([.!?])\s+/g, '$1\u0001').split('\u0001')) {
@@ -152,6 +147,55 @@ const DB = {
   notesFor: id => wrap(st('notes').index('clientId').getAll(id)),
 };
 
+/* Note identity: a note is uniquely keyed by (clientId, visitDate).
+   putNote() enforces that, so a misbehaving caller can never create a
+   second row for the same visit — it updates the existing row instead. */
+const noteKeyOf = rec => `${rec.clientId}|${rec.visitDate || toDateInput(rec.dateTime || Date.now())}`;
+async function findExistingNote(rec) {
+  if (rec.id != null) return await DB.get('notes', rec.id);
+  const k = noteKeyOf(rec);
+  const matches = (await DB.notesFor(rec.clientId)).filter(x => noteKeyOf(x) === k);
+  if (!matches.length) return null;
+  // Prefer the most complete; tie-break by most recently updated.
+  matches.sort((a, b) => (completion(b).done - completion(a).done) || (Number(b._syncUpdatedAt || 0) - Number(a._syncUpdatedAt || 0)));
+  return matches[0];
+}
+async function putNote(rec) {
+  const existing = await findExistingNote(rec);
+  const merged = existing
+    ? { ...existing, ...rec, id: existing.id, syncId: existing.syncId || rec.syncId || crypto.randomUUID() }
+    : rec;
+  const id = await DB.put('notes', merged);
+  return { id, rec: { ...merged, id } };
+}
+/* Collapse duplicate notes that share (clientId, visitDate). Runs at startup
+   and is idempotent. Keeps the most complete / most recently updated row,
+   re-points plan reminders to it, and tombstones the rest. */
+async function sweepDuplicateNotes() {
+  const byKey = new Map();
+  for (const n of await DB.all('notes')) {
+    const k = noteKeyOf(n);
+    (byKey.get(k) || byKey.set(k, []).get(k)).push(n);
+  }
+  const deleted = JSON.parse(localStorage.getItem('cf_cloud_deleted') || '{}');
+  let removed = 0;
+  for (const [k, group] of byKey) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => (completion(b).done - completion(a).done) || (Number(b._syncUpdatedAt || 0) - Number(a._syncUpdatedAt || 0)));
+    const keep = group[0];
+    for (const lose of group.slice(1)) {
+      // Re-point reminders that referenced the loser.
+      for (const r of await DB.all('reminders')) {
+        if (r.noteId === lose.id) { r.noteId = keep.id; await DB.put('reminders', r); }
+      }
+      if (lose.syncId) deleted[`notes:${lose.syncId}`] = Date.now();
+      await wrap(st('notes', 'readwrite').delete(lose.id));
+      removed++;
+    }
+  }
+  if (removed) { localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted)); scheduleCloudSync(); }
+}
+
 /* ================= Optional Supabase cloud sync ================= */
 const CLOUD_TABLES = ['clients', 'notes', 'reminders'];
 let cloud = null, cloudUser = null, cloudSyncing = null, cloudTimer = null, cloudApplying = false;
@@ -163,7 +207,9 @@ function scheduleCloudSync() {
 function mergeRecords(a, b) {
   const out = new Map();
   for (const item of [...(a || []), ...(b || [])]) {
-    if (!item?.syncId) continue;
+    if (!item) continue;
+    if (!item.syncId) item.syncId = crypto.randomUUID();
+    if (!item._syncUpdatedAt) item._syncUpdatedAt = Date.now();
     const prev = out.get(item.syncId);
     if (!prev || Number(item._syncUpdatedAt || 0) >= Number(prev._syncUpdatedAt || 0)) out.set(item.syncId, item);
   }
@@ -198,13 +244,38 @@ async function syncCloud({ quiet = false } = {}) {
       for (const [key, time] of Object.entries(deletedLocal)) deleted[key] = Math.max(Number(deleted[key] || 0), Number(time));
       const records = {};
       for (const table of CLOUD_TABLES) {
-        records[table] = mergeRecords(remote.records?.[table], local[table]).filter(rec => Number(deleted[`${table}:${rec.syncId}`] || 0) < Number(rec._syncUpdatedAt || 0));
+        records[table] = mergeRecords(remote.records?.[table], local[table])
+          .filter(rec => Number(deleted[`${table}:${rec.syncId}`] || 0) < Number(rec._syncUpdatedAt || 0));
       }
-
+      // Deduplicate notes by (clientId, visitDate) after merge, keeping the
+      // most complete / most recent. Prevents a remote sibling from reviving.
+      const byKey = new Map();
+      for (const n of records.notes || []) {
+        const k = noteKeyOf(n);
+        const prev = byKey.get(k);
+        if (!prev
+          || completion(n).done > completion(prev).done
+          || (completion(n).done === completion(prev).done && Number(n._syncUpdatedAt || 0) > Number(prev._syncUpdatedAt || 0))) {
+          if (prev?.syncId) deleted[`notes:${prev.syncId}`] = Date.now();
+          byKey.set(k, n);
+        } else if (n.syncId) {
+          deleted[`notes:${n.syncId}`] = Date.now();
+        }
+      }
+      records.notes = [...byKey.values()];
+      for (const table of CLOUD_TABLES) {
+        if (local[table].length > 0 && records[table].length === 0) {
+          throw new Error(`Sync aborted to protect your data: local ${table} has ${local[table].length} record(s) but the merged set is empty.`);
+        }
+      }
       const oldBySyncId = {};
       for (const table of CLOUD_TABLES) oldBySyncId[table] = new Map(local[table].filter(x => x.syncId).map(x => [x.syncId, x]));
-      for (const table of CLOUD_TABLES) await DB.clear(table);
+      const payload = { version: 1, records, deleted, syncedAt: new Date().toISOString() };
+      const { error: writeError } = await cloud.from('caseflow_cloud').upsert({ user_id: cloudUser.id, payload, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
+      if (writeError) throw writeError;
+      localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted));
       const clientIdBySyncId = new Map();
+      for (const table of CLOUD_TABLES) await DB.clear(table);
       for (const c of records.clients) {
         const old = oldBySyncId.clients.get(c.syncId);
         const { id: remoteId, ...clientData } = c;
@@ -217,10 +288,6 @@ async function syncCloud({ quiet = false } = {}) {
         const clientId = rec.clientSyncId ? clientIdBySyncId.get(rec.clientSyncId) : rec.clientId;
         await DB.put(table, { ...recordData, ...(old ? { id: old.id } : {}), ...(clientId == null ? {} : { clientId }) });
       }
-      const payload = { version: 1, records, deleted, syncedAt: new Date().toISOString() };
-      const { error: writeError } = await cloud.from('caseflow_cloud').upsert({ user_id: cloudUser.id, payload, updated_at: new Date().toISOString() }, { onConflict: 'user_id' });
-      if (writeError) throw writeError;
-      localStorage.setItem('cf_cloud_deleted', JSON.stringify(deleted));
       if (!quiet) toast('Your notes and reminders are synced.');
       return true;
     } finally { cloudApplying = false; cloudSyncing = null; }
@@ -285,7 +352,7 @@ function dictationHelp() {
   if (/Firefox/.test(ua)) return 'Firefox doesn’t support voice dictation. Use Chrome, or the microphone on your keyboard.';
   return 'This browser can’t do voice dictation here. Use Chrome, or the microphone on your keyboard.';
 }
-let SILENCE_MS = 60000;   // stop after this long with no speech at all
+let SILENCE_MS = 60000;
 function toggleDictation(btn, ta) {
   if (live && live.btn === btn) { stopDictation(); return; }
   stopDictation();
@@ -313,10 +380,10 @@ function toggleDictation(btn, ta) {
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const t = e.results[i][0].transcript;
         if (e.results[i].isFinal) {
-          if (i < next) continue;                       // already added (some phones repeat results)
+          if (i < next) continue;
           next = i + 1;
           let piece = t.trim();
-          if (committed && piece.startsWith(committed)) piece = piece.slice(committed.length).trim();   // phone sent the whole sentence again
+          if (committed && piece.startsWith(committed)) piece = piece.slice(committed.length).trim();
           if (piece) { addSpoken(ta, piece); committed = t.trim(); }
           setStatus('Listening… tap the red mic to stop');
         } else interim += t;
@@ -337,7 +404,6 @@ function toggleDictation(btn, ta) {
     };
     rec.onend = () => {
       if (live !== l) return;
-      // The phone ended the session on its own (it does this after a pause). Start straight away again.
       if (!gotAny && Date.now() - startedAt < 1500) l.quickFails++; else l.quickFails = 0;
       if (l.quickFails >= 3) { stopDictation(); cont('The microphone stopped.'); return; }
       setTimeout(run, 200);
@@ -362,7 +428,7 @@ function breakLong(seg) {
   return [...breakLong(tidy(words.slice(0, best).join(' '))), ...breakLong(words.slice(best).join(' ').replace(/^(and|then|but|also)\s+/i, ''))];
 }
 
-/* ================= Professional wording (rule-based, on this phone) ================= */
+/* ================= Professional wording ================= */
 const POLISH_RULES = [
   [/\b(?:um+|uh+|erm|you know|kind of|sort of|kinda|sorta|basically|literally|pretty much|really)\b[,]?\s*/gi, ''],
   [/\bgonna\b/gi, 'going to'], [/\bwanna\b/gi, 'want to'], [/\bgotta\b/gi, 'have to'],
@@ -375,7 +441,6 @@ const POLISH_RULES = [
   [/\b(we|they|you)['’]re\b/gi, '$1 are'], [/\b(we|they|you)['’]ve\b/gi, '$1 have'], [/\b(we|they|you|he|she)['’]ll\b/gi, '$1 will'],
   [/\bi['’]m\b/gi, 'I am'], [/\bi['’]ve\b/gi, 'I have'], [/\bi['’]ll\b/gi, 'I will'], [/\bi['’]d\b/gi, 'I would'],
   [/(^|[^A-Za-z’'])i(?=[^A-Za-z’']|$)/g, '$1I'],
-  // first person becomes SW
   [/\bI saw (?=(?:the |a |their |her |his )?(?:child|children|tamariki|baby|pepi|pēpi|infant|toddler|boy|girl)\b)/g, 'SW sighted '],
   [/\bI (?:could see|saw|observed|noticed) /g, 'SW observed '],
   [/\bI (?:talked|chatted) (?:about|with|to) /g, 'SW spoke with '],
@@ -383,13 +448,11 @@ const POLISH_RULES = [
   [/\bI felt (?:that )?/g, 'SW formed the impression that '],
   [/\bI am\b/g, 'SW is'], [/\bI have\b/g, 'SW has'], [/\bI would\b/g, 'SW would'], [/\bI will\b/g, 'SW will'],
   [/\bI\b/g, 'SW'], [/\b(with|to|told|asked|for|gave|showed) me\b/g, '$1 SW'], [/\bmy\b/g, 'SW’s'],
-  // reported speech and observations
   [/\btold SW (?:that )?/g, 'advised SW that '],
   [/\b(?:said|says|mentioned|stated) that\b/gi, 'reported that'],
   [/\b(?:said|says|mentioned|stated)\s+(?!to\b|that\b|yes\b|no\b|hello\b|hi\b|thanks\b|thank\b)/gi, 'reported that '],
   [/\b(?:looked|looks|seemed|seems)\s+(?=(?:well|happy|healthy|content|settled|tired|upset|calm|unwell|clean|comfortable|sad|anxious|relaxed|distressed|engaged|good|fine|ok|okay)\b)/gi, 'appeared '],
   [/\blooked like\b/gi, 'appeared to be'], [/\btalked about\b/gi, 'discussed'], [/\ba bit\b/gi, 'somewhat'],
-  // names, acronyms, te reo
   [/\bwhanau ora\b/gi, 'Whānau Ora'], [/\bwhanau\b/gi, 'whānau'], [/\bmaori\b/gi, 'Māori'], [/\bpepi\b/gi, 'pēpi'], [/\bkorero\b/gi, 'kōrero'],
   [/\bkainga ora\b/gi, 'Kāinga Ora'], [/\boranga tamariki\b/gi, 'Oranga Tamariki'], [/\bfamily start\b/gi, 'Family Start'], [/\bplunket\b/gi, 'Plunket'],
   [/\bwinz\b/gi, 'WINZ'], [/\bmsd\b/gi, 'MSD'], [/\bece\b/gi, 'ECE'], [/\bgp\b/gi, 'GP'], [/\bfv\b/gi, 'FV'], [/\bcfp\b/gi, 'CFP'], [/\bacc\b/g, 'ACC'],
@@ -402,7 +465,7 @@ function professionalise(text) {
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
-/* ================= PIN lock (screen lock, not encryption) ================= */
+/* ================= PIN lock ================= */
 const PIN_KEY = 'cf_pin';
 let locked = false, hiddenAt = 0;
 const hasPin = () => !!localStorage.getItem(PIN_KEY);
@@ -492,32 +555,101 @@ async function checkReminders() {
   }
   if (changed && !locked && ['#/reminders', '#/today', '#/aroha'].includes(location.hash)) route();
 }
-function icsText(r) {
-  const z = ms => new Date(ms).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-  const e = s => String(s).replace(/([,;\\])/g, '\\$1').replace(/\n/g, '\\n');
-  const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Case Flow//EN', 'BEGIN:VEVENT', `UID:caseflow-${r.id}-${r.time}@caseflow.local`,
-    `DTSTAMP:${z(Date.now())}`, `DTSTART:${z(r.time)}`, `DTEND:${z(r.time + 900000)}`, `SUMMARY:${e(r.title)}`];
-  if (r.repeatDaily) L.push('RRULE:FREQ=DAILY');
-  L.push('BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${e(r.title)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR');
-  return L.join('\r\n');
-}
 function download(name, text, type) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(text instanceof Blob ? text : new Blob([text], { type })); a.download = name;
   document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
+/* Turn spoken/typed natural language into a timestamp. Understands:
+   today, tomorrow, in N days/weeks, weekday names, next week/month,
+   times like "2pm", "14:30", "noon", "morning", "afternoon". */
+function normalizeSpokenTime(text) {
+  const numWords = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
+  return String(text || '')
+    .replace(/\bat\s+/gi, ' ')
+    .replace(/\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b/gi, m => numWords[m.toLowerCase()] ?? m);
+}
+const PLAN_DEFAULT_HOUR = 9;
+const PLAN_DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+const PLAN_NUM = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7 };
+function parsePlanTime(text, now = Date.now()) {
+  const s = String(text || '').toLowerCase(), d = new Date(now);
+  let m, dated = true;
+  if (/\btoday\b/.test(s)) { /* today */ }
+  else if (/\btomorrow\b/.test(s)) d.setDate(d.getDate() + 1);
+  else if ((m = s.match(/\bin (\d+|an?|one|two|three|four|five|six|seven) (day|week)s?\b/))) {
+    const n = +m[1] || PLAN_NUM[m[1]]; d.setDate(d.getDate() + n * (m[2] === 'week' ? 7 : 1));
+  }
+  else if ((m = s.match(/\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/))) {
+    let diff = (PLAN_DAYS.indexOf(m[1]) - d.getDay() + 7) % 7; if (diff === 0) diff = 7;
+    d.setDate(d.getDate() + diff);
+  }
+  else if (/\bnext week\b/.test(s)) d.setDate(d.getDate() + ((8 - d.getDay()) % 7 || 7));
+  else if (/\bnext month\b/.test(s)) d.setMonth(d.getMonth() + 1);
+  else dated = false;
+  let hour = PLAN_DEFAULT_HOUR, min = 0, timed = true;
+  const t = s.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/) || s.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  if (t) {
+    hour = +t[1]; min = +(t[2] || 0);
+    if (t[3] === 'pm' && hour < 12) hour += 12;
+    if (t[3] === 'am' && hour === 12) hour = 0;
+  } else if (/\bnoon\b/.test(s)) hour = 12;
+  else if (/\bafternoon\b/.test(s)) hour = 14;
+  else if (/\bmorning\b/.test(s)) hour = 9;
+  else timed = false;
+  d.setHours(hour, min, 0, 0);
+  if (!dated) {
+    if (timed && d.getTime() > now) return d.getTime();
+    if (timed) d.setDate(d.getDate() + 1);
+    else { d.setHours(PLAN_DEFAULT_HOUR, 0, 0, 0); d.setDate(d.getDate() + 1); }
+    while ([0, 6].includes(d.getDay()) && !timed) d.setDate(d.getDate() + 1);
+  }
+  if (d.getTime() <= now) return now + 3600000;
+  return d.getTime();
+}
+function friendlyWhen(ms) {
+  const d = new Date(ms), t0 = new Date(); t0.setHours(0, 0, 0, 0);
+  const days = Math.round((new Date(ms).setHours(0, 0, 0, 0) - t0.getTime()) / 86400000);
+  const time = d.toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' });
+  const day = days === 0 ? 'Today' : days === 1 ? 'Tomorrow'
+    : d.toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'short' });
+  return `${day}, ${time}`;
+}
 function reminderDialog(clientId, defaultTitle) {
   return new Promise(res => {
     const d = openDialog(`<form method="dialog"><h2>New reminder</h2>
-      <label for="rt">What to remember</label><input id="rt" type="text" value="${esc(defaultTitle)}" required>
-      <label for="rd" style="margin-top:.7rem">When</label><input id="rd" type="datetime-local" value="${toLocalInput(Date.now() + 3600000)}" required>
+      <label for="rt">What to remember</label>
+      <div class="voicefield">
+        <input id="rt" type="text" value="${esc(defaultTitle)}" required>
+        ${micBtn('rt', 'Dictate reminder')}
+      </div>
+      <label for="rw" style="margin-top:.7rem">When</label>
+      <div class="voicefield">
+        <input id="rw" type="text" autocomplete="off" placeholder="e.g. tomorrow 2pm, Friday morning, in 3 days, next Monday at noon" required>
+        ${micBtn('rw', 'Dictate when')}
+      </div>
+      <p class="hint" id="rwpreview" aria-live="polite"></p>
       <label class="check" style="margin-top:.8rem"><input id="rr" type="checkbox"> Repeat daily</label><p class="err" id="rerr"></p>
       <div class="row"><button class="btn ghost" value="cancel">Cancel</button><button class="btn" value="ok">Save reminder</button></div></form>`);
+    const updatePreview = () => {
+      const txt = $('#rw').value.trim();
+      if (!txt) { $('#rwpreview').textContent = ''; return; }
+      const t = parsePlanTime(normalizeSpokenTime(txt));
+      $('#rwpreview').textContent = '→ ' + friendlyWhen(t);
+    };
+    $('#rw').addEventListener('input', updatePreview);
+    $$('.mic', d).forEach(b => b.onclick = () => toggleDictation(b, $('#' + b.dataset.for)));
     $('form', d).addEventListener('submit', async e => {
       if (e.submitter && e.submitter.value === 'cancel') return;
-      const time = new Date($('#rd').value).getTime(), repeat = $('#rr').checked;
-      if (!$('#rt').value.trim() || isNaN(time)) { e.preventDefault(); $('#rerr').textContent = 'Add a title and a time.'; return; }
-      if (!repeat && time <= Date.now()) { e.preventDefault(); $('#rerr').textContent = 'Pick a time in the future.'; return; }
+      const whenText = $('#rw').value.trim();
+      const repeat = $('#rr').checked;
+      if (!$('#rt').value.trim() || !whenText) {
+        e.preventDefault(); $('#rerr').textContent = 'Add a title and when to remember it.'; return;
+      }
+      const time = parsePlanTime(normalizeSpokenTime(whenText));
+      if (!repeat && time <= Date.now()) {
+        e.preventDefault(); $('#rerr').textContent = 'That time has already passed. Try “tomorrow morning” or “Friday 2pm”.'; return;
+      }
       d.dataset.rec = JSON.stringify({ title: $('#rt').value.trim(), time, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', clientId, repeatDaily: repeat, done: false });
     });
     d.onclose = async () => {
@@ -527,7 +659,7 @@ function reminderDialog(clientId, defaultTitle) {
   });
 }
 
-/* ================= Word document (matches your case note template) ================= */
+/* ================= Word document ================= */
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 function crc32(buf) {
   if (!crc32.t) { crc32.t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; crc32.t[n] = c >>> 0; } }
@@ -654,9 +786,99 @@ const STEP_PROMPTS = {
   present: 'Who was there?', purpose: 'Why were you visiting?', childSighted: 'Did you see the child?',
   general: 'What happened during the visit?', attachmentParenting: 'How are the caregiver and child together?',
   safetyWellbeing: 'How are the child’s safety and wellbeing?', cfp: 'Anything to note for CFP?',
-  services: 'Which services or agencies are involved?', plan: 'What happens next?',
+  services: 'Which services or agencies are involved?', plan: 'What happens next? Each bullet becomes a reminder. Add a day or time, e.g. "Call Mum Friday 2pm".',
 };
 const STEP_LABEL = Object.fromEntries([...HEAD_FIELDS.map(([k, l]) => [k, l]), ...SECTIONS]);
+
+/* ================= Plan bullets become reminders ================= */
+const planLines = text => String(text || '').split(/\r?\n/).map(l => l.replace(/^\s*[-•*–]\s+/, '').trim()).filter(Boolean);
+const planKey = l => l.toLowerCase().replace(/\s+/g, ' ');
+async function syncPlanReminders(rec, choices = new Map()) {
+  if (localStorage.getItem('cf_plan_reminders') === '0') return null;
+  const lines = planLines(rec.plan), keep = new Set(lines.map(planKey));
+  const map = { ...(rec.planReminders || {}) };
+  const bySync = new Map((await DB.all('reminders')).map(r => [r.syncId, r]));
+  let created = 0, removed = 0;
+  for (const [k, syncId] of Object.entries(map)) {
+    if (keep.has(k)) continue;
+    const r = bySync.get(syncId);
+    if (r && !r.done) { await DB.del('reminders', r.id); removed++; }
+    delete map[k];
+  }
+  for (const line of lines) {
+    const k = planKey(line);
+    if (k in map || !choices.has(k)) continue;
+    const time = choices.get(k);
+    if (time == null) { map[k] = 'skipped'; continue; }
+    const syncId = crypto.randomUUID();
+    await DB.put('reminders', {
+      syncId, title: 'Plan: ' + line, time, clientId: rec.clientId,
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', repeatDaily: false, done: false,
+    });
+    map[k] = syncId; created++;
+  }
+  return { map, created, removed };
+}
+function planReminderSheet(lines) {
+  return new Promise(res => {
+    const items = lines.map(line => ({ line, time: parsePlanTime(line), skip: false }));
+    const timeVal = ms => toLocalInput(ms).slice(11, 16);
+    const rowHtml = (it, i) => `<div class="prow" data-i="${i}">
+      <p class="ptitle">${esc(it.line)}</p>
+      <p class="pwhen" id="pw${i}"></p>
+      <div class="qchips" role="group" aria-label="Day">
+        <button type="button" class="pchip" data-day="1">Tomorrow</button>
+        <button type="button" class="pchip" data-day="2">In 2 days</button>
+        <button type="button" class="pchip" data-day="mon">Next Monday</button>
+        <button type="button" class="pchip" data-skip="1">No reminder</button>
+      </div>
+      <div class="qchips" role="group" aria-label="Time of day">
+        <button type="button" class="pchip" data-hour="9">Morning 9am</button>
+        <button type="button" class="pchip" data-hour="12">Midday</button>
+        <button type="button" class="pchip" data-hour="15">Afternoon 3pm</button>
+      </div>
+      <div class="pdt"><input type="date" class="pd" aria-label="Date"><input type="time" class="pt" aria-label="Time"></div>
+    </div>`;
+    const d = openDialog(`<form method="dialog"><h2>Set Plan reminders</h2>
+      <p class="hint">Check the day and time for each one, or tap No reminder.</p>
+      ${items.map(rowHtml).join('')}<p class="err" id="plerr"></p>
+      <div class="row sticky"><button class="btn ghost" value="skip">Skip all</button><button class="btn" value="ok">Set reminders</button></div></form>`, 'sheet');
+    const paint = i => {
+      const it = items[i], row = $(`.prow[data-i="${i}"]`, d);
+      row.classList.toggle('off', it.skip);
+      $('#pw' + i, d).textContent = it.skip ? 'No reminder for this one' : friendlyWhen(it.time);
+      $('.pd', row).value = toDateInput(it.time); $('.pt', row).value = timeVal(it.time);
+      $$('[data-skip]', row).forEach(b => b.setAttribute('aria-pressed', String(it.skip)));
+    };
+    const setDate = (it, fn) => { const t = new Date(it.time); fn(t); it.time = t.getTime(); it.skip = false; };
+    items.forEach((_, i) => paint(i));
+    d.addEventListener('click', e => {
+      const b = e.target.closest('button'); if (!b || !b.closest('.prow')) return;
+      const i = +b.closest('.prow').dataset.i, it = items[i];
+      if (b.dataset.skip) it.skip = !it.skip;
+      else if (b.dataset.day === 'mon') setDate(it, t => { const base = new Date(); t.setFullYear(base.getFullYear(), base.getMonth(), base.getDate() + ((8 - base.getDay()) % 7 || 7)); });
+      else if (b.dataset.day) setDate(it, t => { const base = new Date(); t.setFullYear(base.getFullYear(), base.getMonth(), base.getDate() + +b.dataset.day); });
+      else if (b.dataset.hour) setDate(it, t => t.setHours(+b.dataset.hour, 0, 0, 0));
+      else return;
+      if (navigator.vibrate) navigator.vibrate(8);
+      paint(i);
+    });
+    d.addEventListener('change', e => {
+      const row = e.target.closest('.prow'); if (!row) return;
+      const i = +row.dataset.i, v = new Date($('.pd', row).value + 'T' + ($('.pt', row).value || '09:00')).getTime();
+      if (!isNaN(v)) { items[i].time = v; items[i].skip = false; }
+      paint(i);
+    });
+    $('form', d).addEventListener('submit', e => {
+      const v = e.submitter?.value;
+      if (v === 'skip') { items.forEach(it => it.skip = true); return; }
+      if (v === 'ok' && items.some(it => !it.skip && it.time <= Date.now())) {
+        e.preventDefault(); $('#plerr', d).textContent = 'One of the times has already passed. Pick a time in the future.';
+      }
+    });
+    d.onclose = () => res(d.returnValue ? items : null);
+  });
+}
 
 async function noteForm(clientId, noteId) {
   const c = await DB.get('clients', clientId);
@@ -666,17 +888,27 @@ async function noteForm(clientId, noteId) {
   const today = toDateInput(Date.now());
   const vals = { visitDate: n?.visitDate || (n ? toDateInput(n.dateTime) : today) };
   for (const k of FIELD_KEYS) vals[k] = n ? ((k === 'general' && !('general' in n)) ? legacy.map(x => n[x]).filter(Boolean).join('\n') : (n[k] ?? '')) : '';
-  if (!n) vals.present = (c.usualPresent ?? ['SW']).join(', ');           // autofill Present
-  let currentId = n?.id, dirty = false, deleted = false, userEdited = false, timer = null, chain = Promise.resolve();
-  let mode = n ? 'review' : 'guide', step = 0, saveText = 'Autosave on'; const extraNames = [];
+  if (!n) vals.present = (c.usualPresent ?? ['SW']).join(', ');
+
+  // Numeric id assigned by IndexedDB on first save. putNote() additionally
+  // enforces uniqueness on (clientId, visitDate), so even if some caller
+  // fires twice, the second write updates the existing row.
+  let currentId = n?.id ?? null;
+  let deleted = false;
+  let chain = Promise.resolve(), saving = null;
+  let planMap = { ...(n?.planReminders || {}) };
+  let mode = n ? 'review' : 'guide', step = 0;
+  const extraNames = [];
   const total = FIELD_KEYS.length;
 
-  /* ---- autosave (reads the values, never the screen) ---- */
-  const setState = t => { saveText = t; const el = $('#saveState'); if (el) el.textContent = t; };
   const build = () => {
-    const rec = { ...(n || {}), clientId }; delete rec.draftTranscript;
-    rec.visitDate = vals.visitDate || today; rec.dateTime = new Date(rec.visitDate + 'T12:00:00').getTime();
+    const rec = { ...(n || {}), clientId };
+    delete rec.draftTranscript;
+    if (currentId != null) rec.id = currentId;
+    rec.visitDate = vals.visitDate || today;
+    rec.dateTime = new Date(rec.visitDate + 'T12:00:00').getTime();
     for (const k of FIELD_KEYS) rec[k] = (vals[k] || '').trim();
+    rec.planReminders = planMap;
     return rec;
   };
   const learnPresent = async str => {
@@ -685,34 +917,60 @@ async function noteForm(clientId, noteId) {
     const add = splitNames(str).filter(x => !has(usual, x) && !has(known, x));
     if (add.length) await DB.put('clients', { ...fresh, knownPresent: [...known, ...add] });
   };
+
+  // Single-write save. The whole final state (including planReminders) is
+  // built before writing; putNote() folds it into the existing row if one
+  // already exists for this (clientId, visitDate). No second put.
   const save = (final = false) => {
     if (deleted) return Promise.resolve(null);
     if (final) stopDictation();
-    if (!final && !currentId && !userEdited) return Promise.resolve(null);
     const rec = build();
-    if (!final && !currentId && !FIELD_KEYS.some(k => rec[k])) return Promise.resolve(null);
-    const p = chain.then(async () => {
+    if (!FIELD_KEYS.some(k => rec[k])) return Promise.resolve(null);
+    if (saving) return saving.then(() => save(final));
+    saving = chain.then(async () => {
       if (deleted) return null;
-      if (currentId) rec.id = currentId;
-      currentId = await DB.put('notes', rec); rec.id = currentId; dirty = false;
-      setState('Saved ' + new Date().toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' }));
+      if (final) {
+        await learnPresent(rec.present);
+        if (localStorage.getItem('cf_plan_reminders') !== '0') {
+          const fresh = planLines(rec.plan).filter(l => !(planKey(l) in planMap));
+          const choices = new Map();
+          if (fresh.length) {
+            const picked = await planReminderSheet(fresh);
+            if (picked) for (const it of picked) choices.set(planKey(it.line), it.skip ? null : it.time);
+          }
+          const r = await syncPlanReminders(rec, choices);
+          if (r) {
+            planMap = r.map; rec.planReminders = r.map;
+            if (r.created) toast(`${r.created} reminder${r.created === 1 ? '' : 's'} set from Plan`, { label: 'View', fn: () => { location.hash = '#/reminders'; } });
+            else if (r.removed) toast('Plan reminders updated.');
+          }
+        }
+      }
+      const { id, rec: stored } = await putNote(rec);
+      currentId = id; rec.id = id;
       const del = $('#delnote'); if (del) del.hidden = false;
-      if (final) await learnPresent(rec.present);
-      return rec;
-    }).catch(() => { setState('Couldn’t autosave. Tap Save note.'); return null; });
-    chain = p; return p;
+      return stored;
+    }).finally(() => { saving = null; });
+    chain = saving;
+    return saving;
   };
-  const queueSave = () => { dirty = true; setState('Saving…'); clearTimeout(timer); timer = setTimeout(() => save(false), 700); };
-  const change = (k, v) => { vals[k] = v; userEdited = true; queueSave(); };
-  const flush = () => { clearTimeout(timer); return dirty && !deleted ? save(false) : chain; };
-  const onHide = () => { if (document.hidden) flush(); };
+
+  const change = (k, v) => { vals[k] = v; };
+  const flush = () => chain;
+  const onHide = () => {};
+
+  const remindBtn = async () => {
+    const rec = build();
+    if (!planLines(rec.plan).some(l => !(planKey(l) in planMap))) { toast('No new Plan bullets to set reminders for.'); return; }
+    await save(true);
+  };
+
   document.addEventListener('visibilitychange', onHide); window.addEventListener('pagehide', flush);
   leaveNote = () => { document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', flush); return flush(); };
 
   const orbHtml = '<button type="button" class="orb" id="orb" data-for="g-in" aria-label="Start talking"><span class="ring"></span><span class="ring r2"></span>' + ICON_MIC + '</button><div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>';
   const wire = () => $$('.mic, .orb').forEach(b => b.onclick = () => { if (navigator.vibrate) navigator.vibrate(8); toggleDictation(b, $('#' + b.dataset.for)); });
 
-  /* ---- guided walk-through: one heading at a time ---- */
   function drawGuide() {
     stopDictation();
     const key = FIELD_KEYS[step];
@@ -728,10 +986,11 @@ async function noteForm(clientId, noteId) {
       body = `${orbHtml}<input id="g-in" type="text" autocomplete="off" placeholder="e.g. first home visit" value="${esc(vals[key])}">`;
     } else {
       body = `${orbHtml}<textarea id="g-in" rows="6" placeholder="Your words appear here, one bullet per line. You can edit them.">${esc(vals[key])}</textarea>
-        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>`;
+        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>
+        ${key === 'plan' ? '<button type="button" class="btn ghost" id="planremind">Set reminders from Plan</button>' : ''}`;
     }
     app.innerHTML = `${head('New note', `#/client/${clientId}`)}
-      <p class="sub">${esc(c.name)} · <span id="saveState">${esc(saveText)}</span></p>
+      <p class="sub">${esc(c.name)}</p>
       <div class="gprog"><div class="gtext"><strong>Step ${step + 1} of ${total}</strong><span>${STEP_LABEL[key]}</span></div><div class="pbar"><i style="width:${(step + 1) / total * 100}%"></i></div></div>
       <section class="card gstep ${SECTIONS.some(([k]) => k === key) ? 's-' + key : ''}"><h2>${STEP_LABEL[key]}</h2><p class="hint">${STEP_PROMPTS[key]}</p>${body}</section>
       <div class="gnav"><button type="button" class="btn ghost" id="gback">Back</button><button type="button" class="btn" id="gnext"></button></div>
@@ -743,6 +1002,7 @@ async function noteForm(clientId, noteId) {
     nextBtn.onclick = () => { if (step < total - 1) { step++; drawGuide(); } else { mode = 'review'; draw(); } };
     $('#greview').onclick = () => { mode = 'review'; draw(); };
     wire();
+    const pr = $('#planremind'); if (pr) pr.onclick = remindBtn;
     const gi = $('#g-in');
     if (gi) gi.addEventListener('input', () => { change(key, gi.value); syncNext(); });
     const pol = $('#polish'); if (pol) pol.onchange = e => localStorage.setItem('cf_polish', e.target.checked ? '1' : '0');
@@ -777,12 +1037,11 @@ async function noteForm(clientId, noteId) {
     }
   }
 
-  /* ---- review: everything on one screen, editable ---- */
   function drawReview() {
     stopDictation();
     const sect = (k, l, inner, extra = '') => `<div class="sect s-${k}" id="w-${k}"><div class="shead"><label for="f-${k}">${l}</label>${extra}<span class="tick" aria-hidden="true">${ICON_CHECK}</span></div>${inner}${micBtn('f-' + k, 'Dictate ' + l)}</div>`;
-    app.innerHTML = `${head('Review note', `#/client/${clientId}`, `<button class="btn small ghost danger-text" id="delnote" type="button"${currentId ? '' : ' hidden'}>Delete</button>`)}
-      <p class="sub">${esc(c.name)} · <span id="saveState">${esc(saveText)}</span></p>
+    app.innerHTML = `${head('Review note', `#/client/${clientId}`, `<button class="btn small ghost danger-text" id="delnote" type="button"${currentId != null ? '' : ' hidden'}>Delete</button>`)}
+      <p class="sub">${esc(c.name)}</p>
       <form id="nf" class="stack">
         <div class="progress" id="prog" role="status"><div class="ptext"><strong id="pcount"></strong><span id="plabel"></span></div><div class="pbar"><i id="pfill"></i></div>
           <div class="chips">${FIELD_KEYS.map(k => `<button type="button" class="chip" data-k="${k}">${ICON_CHECK}${CHIP_LABELS[k]}</button>`).join('')}</div></div>
@@ -790,6 +1049,7 @@ async function noteForm(clientId, noteId) {
         <div class="sect"><div class="shead"><label for="f-visitDate">Date</label></div><input id="f-visitDate" type="date" required value="${esc(vals.visitDate)}"></div>
         ${HEAD_FIELDS.map(([k, l, ph]) => sect(k, l, `<input id="f-${k}" type="text" autocomplete="off" placeholder="${ph}" value="${esc(vals[k])}">`, k === 'childSighted' ? '<div class="seg" id="yn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>' : '')).join('')}
         ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(vals[k])}</textarea>`)).join('')}
+        <button type="button" class="btn ghost" id="planremind">Set reminders from Plan</button>
         <button class="btn" type="submit">Save note</button>
         <div class="actions"><button type="button" class="btn ghost" id="wordbtn">Save as Word</button><button type="button" class="btn ghost" id="sendbtn">Send to my email</button></div>
       </form>`;
@@ -822,6 +1082,7 @@ async function noteForm(clientId, noteId) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
     wire(); refresh();
+    const pr = $('#planremind'); if (pr) pr.onclick = remindBtn;
     const ts = $('#tosteps'); if (ts) ts.onclick = () => { mode = 'guide'; step = 0; draw(); };
     $('#nf').onsubmit = async e => { e.preventDefault(); await save(true); location.hash = `#/client/${clientId}`; };
     $('#wordbtn').onclick = async () => {
@@ -830,9 +1091,10 @@ async function noteForm(clientId, noteId) {
     };
     $('#sendbtn').onclick = async () => { const rec = await save(true); if (rec) await sendWord(rec, c); };
     $('#delnote').onclick = async () => {
+      if (!currentId) return;
       if (!await confirmBox('Delete this note? This can’t be undone.')) return;
-      deleted = true; clearTimeout(timer);
-      await chain; if (currentId) await DB.del('notes', currentId);
+      deleted = true;
+      await chain; await DB.del('notes', currentId);
       location.hash = `#/client/${clientId}`;
     };
   }
@@ -871,7 +1133,8 @@ async function settingsView() {
         ${AROHA_CENTRES.map(c => `<button type="button" data-pick="${c.key}" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><img src="https://qwintzbeatz.github.io/AROHA/${c.gif}" alt="" loading="lazy" style="display:block;width:100%;height:72px;object-fit:cover;border-radius:10px"><small style="display:block;padding:.25rem .1rem">${esc(c.day)} · ${esc(c.name.replace('Third eye · ', ''))}</small></button>`).join('')}
       </div></section>
           <section class="section card"><h2 style="margin-top:0">Dictation</h2>
-      <label class="switchrow compact"><input id="bulletSound" type="checkbox" ${localStorage.getItem('cf_bullet_sound') === '0' ? '' : 'checked'}><span>Tick sound when a bullet is added</span></label></section>
+      <label class="switchrow compact"><input id="bulletSound" type="checkbox" ${localStorage.getItem('cf_bullet_sound') === '0' ? '' : 'checked'}><span>Tick sound when a bullet is added</span></label>
+      <label class="switchrow compact"><input id="planRem" type="checkbox" ${localStorage.getItem('cf_plan_reminders') === '0' ? '' : 'checked'}><span>Set reminders from Plan bullets</span></label></section>
     <section class="section card"><h2 style="margin-top:0">Screen lock</h2>
       <p class="hint">${hasPin() ? 'A PIN is set. Case Flow locks after a minute in the background.' : 'Add a PIN so nobody can open your notes if they pick up your phone. It’s a screen lock, not encryption.'}</p>
       <button class="btn ghost" id="setpin" type="button">${hasPin() ? 'Change PIN' : 'Set a PIN'}</button>
@@ -902,6 +1165,7 @@ async function settingsView() {
   });
   paintThemePick();
   $('#bulletSound').onchange = e => localStorage.setItem('cf_bullet_sound', e.target.checked ? '1' : '0');
+  $('#planRem').onchange = e => localStorage.setItem('cf_plan_reminders', e.target.checked ? '1' : '0');
   $('#themeToggle').onchange = e => {
     const selected = applyTheme(e.target.checked ? 'light' : 'dark');
     localStorage.setItem('cf_theme', selected);
@@ -1000,8 +1264,9 @@ function arohaTodayIndex() {
   const day = Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime() / 86400000);
   return ((day % AROHA_WHakatauki.length) + AROHA_WHakatauki.length) % AROHA_WHakatauki.length;
 }
+
 /* ================= Today ================= */
-const FOLLOW_UP_DAYS = 14;   // a client with no note for this long shows under "To follow up"
+const FOLLOW_UP_DAYS = 14;
 const LIST_LIMIT = 8;
 function agoText(ms) {
   const d = Math.floor((Date.now() - ms) / 86400000);
@@ -1012,42 +1277,34 @@ async function todayView() {
   const startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(), endMs = startMs + 86400000;
   const [clients, notes, reminders] = await Promise.all([DB.all('clients'), DB.all('notes'), DB.all('reminders')]);
   const byId = Object.fromEntries(clients.map(c => [c.id, c]));
-
   const due = reminders
     .filter(r => (!r.done && r.time < endMs) || (r.done && r.time >= startMs && r.time < endMs))
     .sort((a, b) => (a.done - b.done) || (a.time - b.time));
-
   const drafts = notes
     .filter(n => byId[n.clientId] && completion(n).done < completion(n).total)
     .sort((a, b) => b.dateTime - a.dateTime);
-
   const lastNote = {};
   for (const n of notes) if (!lastNote[n.clientId] || n.dateTime > lastNote[n.clientId]) lastNote[n.clientId] = n.dateTime;
   const follow = clients
     .filter(c => !lastNote[c.id] || nowMs - lastNote[c.id] > FOLLOW_UP_DAYS * 86400000)
     .sort((a, b) => (lastNote[a.id] ? 0 : 1) - (lastNote[b.id] ? 0 : 1) || (lastNote[a.id] || 0) - (lastNote[b.id] || 0) || a.name.localeCompare(b.name));
-
   const q = AROHA_WHakatauki[arohaTodayIndex()];
   const more = (total, noun) => total > LIST_LIMIT ? `<p class="hint">+ ${total - LIST_LIMIT} more ${noun}</p>` : '';
   const head2 = (title, n) => `<h2>${title}${n ? ` <span class="pill warn">${n}</span>` : ''}</h2>`;
-
   const remRows = due.map(r => {
     const c = byId[r.clientId];
     const when = r.time < startMs ? fmtDT(r.time) : new Date(r.time).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' });
     const href = c ? `#/client/${c.id}` : '#/reminders';
     return `<li class="row ${r.done ? '' : 'live'}"><a class="grow" href="${href}" style="color:inherit;text-decoration:none"><b>${esc(r.title)}</b><span>${when}${r.repeatDaily ? ' · daily' : ''}${r.done ? ' · alerted' : r.time < startMs ? ' · overdue' : ''}<br>${esc(c ? c.name : 'General')}</span></a></li>`;
   }).join('');
-
   const draftRows = drafts.slice(0, LIST_LIMIT).map(n => {
     const first = String(n.general || n.presentingNeed || n.korero || '').split(/\r?\n/).find(Boolean) || '';
     return `<li><a href="#/note/${n.clientId}/${n.id}"><div class="ntop"><span class="when">${esc(byId[n.clientId].name)} · ${fmtD(n.dateTime)}</span>${pill(n)}</div><span class="snip">${esc(first || '(empty note)')}</span></a></li>`;
   }).join('');
-
   const followRows = follow.slice(0, LIST_LIMIT).map(c => {
     const sub = lastNote[c.id] ? `Last note ${agoText(lastNote[c.id])}` : 'No notes yet';
     return `<li><a class="crow" href="#/client/${c.id}"><span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span><span class="cmeta"><strong>${esc(c.name)}</strong><span>${sub}</span></span></a></li>`;
   }).join('');
-
   const allClear = !due.length && !drafts.length && !follow.length;
   app.innerHTML = `<header class="hero"><h1>Today</h1><p>${now.toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long' })}</p></header>
     <section class="section card"><p><strong>${esc(q.mi)}</strong></p><p>${esc(q.en)}</p><p class="hint">${esc(q.note)}</p></section>
@@ -1095,6 +1352,7 @@ window.addEventListener('hashchange', route);
 
 (async function init() {
   try { await dbReady; } catch { app.innerHTML = '<p class="empty">Case Flow can’t store data in this browser. Turn off private browsing and try again.</p>'; return; }
+  await sweepDuplicateNotes().catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   await initCloud().catch(() => {});
@@ -1102,6 +1360,6 @@ window.addEventListener('hashchange', route);
   setInterval(checkReminders, 15000);
   setInterval(() => {
     applyDailyColor();
-    if (!locked && ['#/today', '#/aroha'].includes(location.hash) && !$('dialog[open]')) todayView();
+    if (!locked && ['#/today', '#/aroha'].includes(location.hash) && !$('dialog[open]') !== null) todayView();
   }, 60000);
 })();
