@@ -24,6 +24,15 @@ const app = $('#app');
     #app .padd input { flex: 1 1 0; }
     #app .fixlast { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; max-width: 100%; }
     #app .fixlast > span { flex: 1 1 12rem; overflow-wrap: anywhere; word-break: break-word; }
+    #app textarea[data-single], #app #g-in { resize: none; overflow: hidden; }
+    #app .orb:not(.on) { animation: cfOrbPulse 1.8s ease-out infinite; box-shadow: 0 0 0 0 var(--accent, #f5a524), 0 0 22px 4px var(--accent, #f5a524); }
+    #app .orb.on { animation: none; }
+    @keyframes cfOrbPulse { 0% { box-shadow: 0 0 0 0 var(--accent, #f5a524), 0 0 22px 4px var(--accent, #f5a524); } 70% { box-shadow: 0 0 0 22px transparent, 0 0 22px 4px var(--accent, #f5a524); } 100% { box-shadow: 0 0 0 0 transparent, 0 0 22px 4px var(--accent, #f5a524); } }
+    @media (prefers-reduced-motion: reduce) { #app .orb:not(.on) { animation: none; } }
+    #app .orb-cue { text-align: center; font-weight: 700; font-size: 1.05rem; margin: .4rem 0 .8rem; color: var(--accent, #f5a524); }
+    #app .orb-cue .t-on { display: none; }
+    #app .orb.on ~ .orb-cue .t-off { display: none; }
+    #app .orb.on ~ .orb-cue .t-on { display: inline; }
     #listening {
       max-width: calc(100vw - 1.5rem); box-sizing: border-box;
       white-space: normal; overflow-wrap: anywhere; word-break: break-word;
@@ -122,11 +131,14 @@ function insertAtCursor(el, word) {
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.focus();
 }
+const BULLET_MARK_RE = /^\s*[•\-*–]\s*/;
+const unbullet = text => String(text || '').split(/\r?\n/).map(l => l.replace(BULLET_MARK_RE, '').trimEnd()).join('\n');
+const bulletise = text => String(text || '').split(/\r?\n/).map(l => { const b = l.replace(BULLET_MARK_RE, '').trimEnd(); return b ? '• ' + b : ''; }).join('\n');
 function addSpoken(ta, text) {
   const t = (text || '').trim(); if (!t) return;
   const notify = () => ta.dispatchEvent(new Event('input', { bubbles: true }));
   const polish = localStorage.getItem('cf_polish') !== '0';
-  if (ta.tagName !== 'TEXTAREA') {
+  if (ta.tagName !== 'TEXTAREA' || ta.dataset.single) {
     const cleaned = polish ? professionalise(t, !ta.value.trim()) : applyMaoriAndCustom(t, !ta.value.trim());
     ta.value = ta.value.trim() ? appendText(ta.value, cleaned) : cleaned;
     showLastHeard(ta, t);
@@ -1130,7 +1142,7 @@ async function noteForm(clientId, noteId) {
   document.addEventListener('visibilitychange', onHide); window.addEventListener('pagehide', flush);
   leaveNote = () => { document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', flush); return flush(); };
 
-  const orbHtml = '<button type="button" class="orb" id="orb" data-for="g-in" aria-label="Start talking"><span class="ring"></span><span class="ring r2"></span>' + ICON_MIC + '</button><div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>';
+  const orbHtml = '<button type="button" class="orb" id="orb" data-for="g-in" aria-label="Start talking"><span class="ring"></span><span class="ring r2"></span>' + ICON_MIC + '</button><div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><p class="orb-cue" aria-hidden="true"><span class="t-off">Tap the mic and just talk</span><span class="t-on">Listening… tap again to stop</span></p>';
   const wire = () => $$('.mic, .orb').forEach(b => b.onclick = () => { if (navigator.vibrate) navigator.vibrate(8); toggleDictation(b, $('#' + b.dataset.for)); });
 
   const kupuHtml = `<div class="chips kupubar" aria-label="Insert te reo Māori kupu">${KUPU_BAR.map(k => `<button type="button" class="chip kupu" data-kupu="${esc(k)}">${esc(k)}</button>`).join('')}</div>`;
@@ -1148,10 +1160,9 @@ async function noteForm(clientId, noteId) {
     } else if (key === 'childSighted') {
       body = '<div class="bigyn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>';
     } else if (key === 'purpose') {
-      body = `${orbHtml}<input id="g-in" type="text" autocomplete="off" placeholder="e.g. first home visit" value="${esc(vals[key])}">${kupuHtml}${fixLastHtml}`;
+      body = `${orbHtml}<textarea id="g-in" rows="2" data-single placeholder="e.g. first home visit">${esc(vals[key])}</textarea>`;
     } else {
-      body = `${orbHtml}<textarea id="g-in" rows="6" placeholder="Your words appear here, one bullet per line. You can edit them.">${esc(vals[key])}</textarea>
-        ${kupuHtml}${fixLastHtml}
+      body = `${orbHtml}<textarea id="g-in" rows="6" placeholder="Your words appear here as you talk. You can also tap here to type or fix them.">${esc(vals[key])}</textarea>
         <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>
         <label class="switchrow compact"><input type="checkbox" id="maoriBoost"${localStorage.getItem('cf_maori_boost') === '1' ? ' checked' : ''}><span>Māori soundalike boost</span></label>`;
     }
@@ -1171,9 +1182,8 @@ async function noteForm(clientId, noteId) {
     const gi = $('#g-in');
     if (gi) {
       gi.addEventListener('input', () => { change(key, gi.value); syncNext(); });
-      $$('[data-kupu]').forEach(b => b.onclick = () => insertAtCursor(gi, b.dataset.kupu));
-      const flb = $('#fixlastBtn');
-      if (flb) flb.onclick = () => { if (lastDictation?.raw) fixWordDialog(lastDictation.raw, gi); };
+      const grow = () => { gi.style.height = 'auto'; gi.style.height = gi.scrollHeight + 'px'; };
+      gi.addEventListener('input', grow); grow(); setTimeout(grow, 0);
     }
     const pol = $('#polish'); if (pol) pol.onchange = e => localStorage.setItem('cf_polish', e.target.checked ? '1' : '0');
     const mb = $('#maoriBoost'); if (mb) mb.onchange = e => localStorage.setItem('cf_maori_boost', e.target.checked ? '1' : '0');
@@ -1220,7 +1230,7 @@ async function noteForm(clientId, noteId) {
         <div class="card kupu-card"><p class="hint" style="margin:0 0 .4rem">Tap a kupu to insert into the active field</p>${kupuHtml}${fixLastHtml}</div>
         <div class="sect"><div class="shead"><label for="f-visitDate">Date</label></div><input id="f-visitDate" type="date" required value="${esc(vals.visitDate)}"></div>
         ${HEAD_FIELDS.map(([k, l, ph]) => sect(k, l, `<input id="f-${k}" type="text" autocomplete="off" placeholder="${ph}" value="${esc(vals[k])}">`, k === 'childSighted' ? '<div class="seg" id="yn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>' : '')).join('')}
-        ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(vals[k])}</textarea>`)).join('')}
+        ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(bulletise(vals[k]))}</textarea>`)).join('')}
         <button class="btn" type="submit">Save note</button>
         <div class="actions"><button type="button" class="btn ghost" id="wordbtn">Save as Word</button><button type="button" class="btn ghost" id="sendbtn">Send to my email</button></div>
       </form>`;
@@ -1240,6 +1250,21 @@ async function noteForm(clientId, noteId) {
     $('#nf').addEventListener('input', e => {
       const id = e.target.id || '';
       if (id === 'f-visitDate') change('visitDate', e.target.value);
+      else if (id.startsWith('f-') && e.target.tagName === 'TEXTAREA' && SECTIONS.some(([sk]) => 'f-' + sk === id)) {
+        const ta = e.target, raw = ta.value, caret = ta.selectionStart ?? raw.length;
+        const lines = raw.split(/\r?\n/); let pos = 0, li = 0;
+        while (li < lines.length - 1 && pos + lines[li].length + 1 <= caret) { pos += lines[li].length + 1; li++; }
+        const col = caret - pos;
+        const nl = raw.split(/\r?\n/).map(l => { const b = l.replace(BULLET_MARK_RE, '').trimEnd(); return b ? '• ' + b : ''; });
+        const pretty = nl.join('\n');
+        if (pretty !== raw) {
+          const newCol = nl[li] ? Math.max(2, col + (nl[li].length - lines[li].length)) : 0;
+          ta.value = pretty;
+          let np = 0; for (let i = 0; i < li; i++) np += nl[i].length + 1;
+          try { ta.setSelectionRange(np + newCol, np + newCol); } catch { /* ignore */ }
+        }
+        change(id.slice(2), unbullet(pretty));
+      }
       else if (id.startsWith('f-')) change(id.slice(2), e.target.value);
       refresh();
     });
