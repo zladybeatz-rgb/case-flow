@@ -77,7 +77,8 @@ function addSpoken(ta, text) {
   const notify = () => ta.dispatchEvent(new Event('input', { bubbles: true }));
   const polish = localStorage.getItem('cf_polish') !== '0';
   if (ta.tagName !== 'TEXTAREA') {
-    ta.value = ta.value.trim() ? appendText(ta.value, t) : (polish ? professionalise(t) : t.charAt(0).toUpperCase() + t.slice(1));
+    const cleaned = polish ? professionalise(t, !ta.value.trim()) : (ta.value.trim() ? t : t.charAt(0).toUpperCase() + t.slice(1));
+    ta.value = ta.value.trim() ? appendText(ta.value, cleaned) : cleaned;
     notify(); return;
   }
   let added = 0;
@@ -369,6 +370,7 @@ function toggleDictation(btn, ta) {
     const rec = new SR(); l.rec = rec;
     let startedAt = Date.now(), gotAny = false, next = 0, committed = '';
     rec.lang = 'en-NZ'; rec.continuous = true; rec.interimResults = true;
+    try { rec.maxAlternatives = 5; } catch { /* ignore if unsupported */ }
     clearTimeout(l.startTimer);
     if (!l.started) l.startTimer = setTimeout(() => {
       if (live === l && !l.started) { stopDictation(); toast('The microphone didn’t start. Check the site’s microphone permission and that you’re online, or use the microphone on your keyboard.'); }
@@ -378,15 +380,15 @@ function toggleDictation(btn, ta) {
       gotAny = true; l.lastActivity = Date.now(); l.quickFails = 0;
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        const t = e.results[i][0].transcript;
         if (e.results[i].isFinal) {
           if (i < next) continue;
           next = i + 1;
-          let piece = t.trim();
+          const raw = pickSpeechAlternative(e.results[i]);
+          let piece = raw;
           if (committed && piece.startsWith(committed)) piece = piece.slice(committed.length).trim();
-          if (piece) { addSpoken(ta, piece); committed = t.trim(); }
+          if (piece) { addSpoken(ta, piece); committed = raw; }
           setStatus('Listening… tap the red mic to stop');
-        } else interim += t;
+        } else interim += e.results[i][0].transcript;
       }
       if (interim) setStatus('Hearing: ' + interim.trim());
     };
@@ -428,7 +430,111 @@ function breakLong(seg) {
   return [...breakLong(tidy(words.slice(0, best).join(' '))), ...breakLong(words.slice(best).join(' ').replace(/^(and|then|but|also)\s+/i, ''))];
 }
 
-/* ================= Professional wording ================= */
+/* ================= Professional wording, abbreviations & te reo Māori ================= */
+const CUSTOM_WORDS_KEY = 'cf_custom_words';
+function getCustomWords() {
+  try {
+    const list = JSON.parse(localStorage.getItem(CUSTOM_WORDS_KEY) || '[]');
+    return Array.isArray(list) ? list.filter(x => x && typeof x.from === 'string' && typeof x.to === 'string' && x.from.trim() && x.to.trim()) : [];
+  } catch { return []; }
+}
+function saveCustomWords(list) {
+  localStorage.setItem(CUSTOM_WORDS_KEY, JSON.stringify(list));
+}
+const escReg = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const MAORI_DETECT_RE = /\b(?:wh[aā]nau|tamariki|k[oō]rero|p[eē]pi|mokopuna|rangatahi|kaum[aā]tua|kuia|koroua|matua|m[aā]tua|wahine|w[aā]hine|t[aā]ne|hap[uū]|iwi|marae|p[oō]whiri|poroporoaki|karakia|mihi|mihimihi|waiata|hongi|koha|hui|w[aā]nanga|r[uū]nanga|tikanga|kawa|kaupapa|manaaki(?:tanga)?|whakawhanaungatanga|kaitiakitanga|rangatiratanga|kotahitanga|aroha(?:nui)?|wairua|hauora|hinengaro|tinana|whakapapa|wh[aā]ngai|whakatauk[iī]|mauri|mana|ng[aā]kau|t[uū]puna|t[iī]puna|t[uū]rangawaewae|tangata|whenua|kaimahi|kai[aā]whina|[aā]whina|tuakana|teina|manuhiri|tautoko|k[oō]hanga|kura|k[aā]inga|oranga|whatu|p[uū]tea|p[aā]nui|tapu|noa|m[aā]ori|p[aā]keh[aā]|aotearoa|tiriti|waitangi)\b/gi;
+function pickSpeechAlternative(res) {
+  const top = (res[0]?.transcript || '').trim();
+  if (!res || res.length <= 1) return top;
+  const customTerms = getCustomWords().flatMap(w => [w.from, w.to]).filter(Boolean).map(s => s.toLowerCase());
+  const scoreText = s => {
+    const maoriHits = (s.match(MAORI_DETECT_RE) || []).length;
+    const lower = s.toLowerCase();
+    const customHits = customTerms.filter(t => lower.includes(t)).length;
+    return maoriHits + customHits;
+  };
+  const topWords = top.split(/\s+/).filter(Boolean).length;
+  let best = top, bestScore = scoreText(top);
+  for (let k = 1; k < res.length; k++) {
+    const alt = (res[k]?.transcript || '').trim();
+    if (!alt) continue;
+    const altWords = alt.split(/\s+/).filter(Boolean).length;
+    if (Math.abs(altWords - topWords) > 2) continue;
+    const s = scoreText(alt);
+    if (s > bestScore) { best = alt; bestScore = s; }
+  }
+  return best;
+}
+
+const keepCase = rep => m => (m[0] === m[0].toUpperCase() && m[0] !== m[0].toLowerCase()) ? rep.charAt(0).toUpperCase() + rep.slice(1) : rep;
+const ACRONYMS = [
+  'AOD', 'CAMHS', 'CYP', 'CYFS', 'DHB', 'FGC', 'FH', 'FOC', 'FOO', 'FS',
+  'GP', 'KRA', 'MH', 'MOC', 'MSD', 'NFA', 'OT', 'SW', 'SWRB', 'WINZ', 'YP',
+  'MGM', 'MGF', 'PGM', 'PGF', 'HV', 'DNA', 'DNKA', 'ECE', 'FV', 'CFP', 'ACC',
+];
+const ABBR_RULES = [
+  ...ACRONYMS.map(a => [new RegExp(`\\b${a}\\b`, 'gi'), a]),
+  ...ACRONYMS.filter(a => a !== 'OT').map(a => [new RegExp(`\\b${a.split('').join('(?:\\.\\s*|\\s+)')}\\b`, 'gi'), a]),
+  [/\bo\.\s*t\b/gi, 'OT'],
+  [/\bp(?:\.\s*|\s+)o(?:\.\s*|\s+)p\b/gi, 'POP'],
+  [/\bf\s*\/\s*u\b/gi, 'F/U'],
+  [/\ba\s*\/\s*p\b/gi, 'A/P'],
+  [/\bc\s*\/\s*n\b/gi, 'C/N'],
+];
+const MAORI_RULES = [
+  [/\bwh[aā]nau ora\b/gi, 'Whānau Ora'],
+  [/\bk[aā]inga ora\b/gi, 'Kāinga Ora'],
+  [/\b(?:oranga tamariki|orange tamariki|oranga tamaricky|orunga tamariki)\b/gi, 'Oranga Tamariki'],
+  [/\bte (?:whatu|fatu|wha ?tu|wa ?tu) (?:ora|aura)\b/gi, 'Te Whatu Ora'],
+  [/\bte puni k[oō]kiri\b/gi, 'Te Puni Kōkiri'],
+  [/\bte tiriti o waitangi\b/gi, 'Te Tiriti o Waitangi'],
+  [/\bte tiriti\b/gi, 'Te Tiriti'],
+  [/\bte ao m[aā]ori\b/gi, 'Te Ao Māori'],
+  [/\bte reo m[aā]ori\b/gi, 'Te Reo Māori'],
+  [/\b(?:k[oō]hanga|cohanga) reo\b/gi, 'Kōhanga Reo'],
+  [/\bkura kaupapa\b/gi, 'Kura Kaupapa'],
+  [/\b(?:tangata whenua|tungata whenua|tangata fenua)\b/gi, keepCase('tangata whenua')],
+  [/\bmana whenua\b/gi, keepCase('mana whenua')],
+  [/\bm[aā]ori\b/gi, 'Māori'],
+  [/\b(?:p[aā]keh[aā]|packeha|pakiha|parkeha)\b/gi, 'Pākehā'],
+  [/\b(?:aotearoa|owtearoa)\b/gi, 'Aotearoa'],
+  [/\b(?:whanau|fanau|farnau|farnow|whano|whanow|phanau|fanow)\b/gi, keepCase('whānau')],
+  [/\b(?:pepi|paypi|peppi)\b/gi, keepCase('pēpi')],
+  [/\b(?:korero|corero|koriro|coreero)\b/gi, keepCase('kōrero')],
+  [/\b(?:tamariki|tamaricky|tammariki|tomariki)\b/gi, keepCase('tamariki')],
+  [/\b(?:mokopuna|mokapuna|mockopuna)\b/gi, keepCase('mokopuna')],
+  [/\b(?:kaumatua|cowmatua|kaumutua)\b/gi, keepCase('kaumātua')],
+  [/\b(?:karakia|carakia|karakea)\b/gi, keepCase('karakia')],
+  [/\b(?:kaupapa|cowpapa|kaupappa)\b/gi, keepCase('kaupapa')],
+  [/\b(?:powhiri|powiri|pohiri)\b/gi, keepCase('pōwhiri')],
+  [/\b(?:wairua|wyrua|wairu)\b/gi, keepCase('wairua')],
+  [/\b(?:tikanga|teekanga|tikunga)\b/gi, keepCase('tikanga')],
+  [/\b(?:manaakitanga|manakitanga|mana kitanga)\b/gi, keepCase('manaakitanga')],
+  [/\bmanaki\b/gi, keepCase('manaaki')],
+  [/\b(?:whakawhanaungatanga|fakawhanaungatanga|whakafanautanga)\b/gi, keepCase('whakawhanaungatanga')],
+  [/\b(?:whakapapa|fakapapa)\b/gi, keepCase('whakapapa')],
+  [/\b(?:whangai|fangai)\b/gi, keepCase('whāngai')],
+  [/\bwhakatauki\b/gi, keepCase('whakataukī')],
+  [/\b(?:kaimahi|kaimahee)\b/gi, keepCase('kaimahi')],
+  [/\b(?:kaiawhina|kaiawina)\b/gi, keepCase('kaiāwhina')],
+  [/\bawhina\b/gi, keepCase('āwhina')],
+  [/\b(?:hauora|howora)\b/gi, keepCase('hauora')],
+  [/\b(?:hinengaro|hinengaru)\b/gi, keepCase('hinengaro')],
+  [/\b(?:kohanga|cohanga)\b/gi, keepCase('kōhanga')],
+  [/\b(?:kainga|kynga)\b/gi, keepCase('kāinga')],
+  [/\b(?:hapu|hapuu|haapu)\b/gi, keepCase('hapū')],
+  [/\b(?:wananga|warnanga|waananga)\b/gi, keepCase('wānanga')],
+  [/\b(?:runanga|roonanga|ruunanga)\b/gi, keepCase('rūnanga')],
+  [/\b(?:tupuna|toopuna)\b/gi, keepCase('tūpuna')],
+  [/\b(?:tipuna|teepuna)\b/gi, keepCase('tīpuna')],
+  [/\bturangawaewae\b/gi, keepCase('tūrangawaewae')],
+  [/\bngakau\b/gi, keepCase('ngākau')],
+  [/\bputea\b/gi, keepCase('pūtea')],
+  [/\bpanui\b/gi, keepCase('pānui')],
+  [/\b(?:waiata|wyata)\b/gi, keepCase('waiata')],
+  [/\b(?:manuhiri|manuheeri)\b/gi, keepCase('manuhiri')],
+];
+
 const POLISH_RULES = [
   [/\b(?:um+|uh+|erm|you know|kind of|sort of|kinda|sorta|basically|literally|pretty much|really)\b[,]?\s*/gi, ''],
   [/\bgonna\b/gi, 'going to'], [/\bwanna\b/gi, 'want to'], [/\bgotta\b/gi, 'have to'],
@@ -441,7 +547,7 @@ const POLISH_RULES = [
   [/\b(we|they|you)['’]re\b/gi, '$1 are'], [/\b(we|they|you)['’]ve\b/gi, '$1 have'], [/\b(we|they|you|he|she)['’]ll\b/gi, '$1 will'],
   [/\bi['’]m\b/gi, 'I am'], [/\bi['’]ve\b/gi, 'I have'], [/\bi['’]ll\b/gi, 'I will'], [/\bi['’]d\b/gi, 'I would'],
   [/(^|[^A-Za-z’'])i(?=[^A-Za-z’']|$)/g, '$1I'],
-  [/\bI saw (?=(?:the |a |their |her |his )?(?:child|children|tamariki|baby|pepi|pēpi|infant|toddler|boy|girl)\b)/g, 'SW sighted '],
+  [/\bI saw (?=(?:the |a |their |her |his )?(?:child|children|tamariki|mokopuna|rangatahi|baby|pepi|pēpi|infant|toddler|boy|girl)\b)/g, 'SW sighted '],
   [/\bI (?:could see|saw|observed|noticed) /g, 'SW observed '],
   [/\bI (?:talked|chatted) (?:about|with|to) /g, 'SW spoke with '],
   [/\bI (?:think|feel) (?:that )?/g, 'SW’s impression is that '],
@@ -453,16 +559,22 @@ const POLISH_RULES = [
   [/\b(?:said|says|mentioned|stated)\s+(?!to\b|that\b|yes\b|no\b|hello\b|hi\b|thanks\b|thank\b)/gi, 'reported that '],
   [/\b(?:looked|looks|seemed|seems)\s+(?=(?:well|happy|healthy|content|settled|tired|upset|calm|unwell|clean|comfortable|sad|anxious|relaxed|distressed|engaged|good|fine|ok|okay)\b)/gi, 'appeared '],
   [/\blooked like\b/gi, 'appeared to be'], [/\btalked about\b/gi, 'discussed'], [/\ba bit\b/gi, 'somewhat'],
-  [/\bwhanau ora\b/gi, 'Whānau Ora'], [/\bwhanau\b/gi, 'whānau'], [/\bmaori\b/gi, 'Māori'], [/\bpepi\b/gi, 'pēpi'], [/\bkorero\b/gi, 'kōrero'],
-  [/\bkainga ora\b/gi, 'Kāinga Ora'], [/\boranga tamariki\b/gi, 'Oranga Tamariki'], [/\bfamily start\b/gi, 'Family Start'], [/\bplunket\b/gi, 'Plunket'],
-  [/\bwinz\b/gi, 'WINZ'], [/\bmsd\b/gi, 'MSD'], [/\bece\b/gi, 'ECE'], [/\bgp\b/gi, 'GP'], [/\bfv\b/gi, 'FV'], [/\bcfp\b/gi, 'CFP'], [/\bacc\b/g, 'ACC'],
+  [/\bfamily start\b/gi, 'Family Start'], [/\bplunket\b/gi, 'Plunket'],
+  ...MAORI_RULES,
+  ...ABBR_RULES,
   [/\bSW SW\b/g, 'SW'], [/\s{2,}/g, ' '], [/\s+([,.;])/g, '$1'],
 ];
-function professionalise(text) {
+function professionalise(text, capFirst = true) {
   let t = String(text);
+  const sep = 'A-Za-z0-9\\u00C0-\\u024F\\u1E00-\\u1EFF';
+  for (const { from, to } of getCustomWords()) {
+    const f = from.trim(), r = to.trim();
+    if (!f || !r) continue;
+    t = t.replace(new RegExp(`(^|[^${sep}])${escReg(f)}(?=[^${sep}]|$)`, 'gi'), (_, p1) => p1 + r);
+  }
   for (const [re, rep] of POLISH_RULES) t = t.replace(re, rep);
   t = t.trim().replace(/^[,;\s]+/, '');
-  return t.charAt(0).toUpperCase() + t.slice(1);
+  return capFirst && t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 }
 
 /* ================= PIN lock ================= */
@@ -553,7 +665,7 @@ async function checkReminders() {
     } else r.done = true;
     await DB.put('reminders', r); changed = true;
   }
-  if (changed && !locked && ['#/reminders', '#/today', '#/aroha'].includes(location.hash)) route();
+  if (changed && !locked && ['#/reminders', '#/today', '#/aroha', '#/tasks'].includes(location.hash)) route();
 }
 function download(name, text, type) {
   const a = document.createElement('a');
@@ -761,6 +873,7 @@ async function clientForm(id) {
     if (!await confirmBox('Delete this client, all their case notes and their reminders? This can’t be undone.')) return;
     for (const x of await DB.notesFor(id)) await DB.del('notes', x.id);
     for (const r of await DB.all('reminders')) if (r.clientId === id) await DB.del('reminders', r.id);
+    saveManualTasks(getManualTasks().filter(t => t.clientId !== id));
     await DB.del('clients', id); location.hash = '#/';
   };
 }
@@ -786,98 +899,18 @@ const STEP_PROMPTS = {
   present: 'Who was there?', purpose: 'Why were you visiting?', childSighted: 'Did you see the child?',
   general: 'What happened during the visit?', attachmentParenting: 'How are the caregiver and child together?',
   safetyWellbeing: 'How are the child’s safety and wellbeing?', cfp: 'Anything to note for CFP?',
-  services: 'Which services or agencies are involved?', plan: 'What happens next? Each bullet becomes a reminder. Add a day or time, e.g. "Call Mum Friday 2pm".',
+  services: 'Which services or agencies are involved?', plan: 'What happens next? Each bullet becomes a task in Tasks.',
 };
 const STEP_LABEL = Object.fromEntries([...HEAD_FIELDS.map(([k, l]) => [k, l]), ...SECTIONS]);
 
-/* ================= Plan bullets become reminders ================= */
+/* ================= Plan bullets become tasks ================= */
 const planLines = text => String(text || '').split(/\r?\n/).map(l => l.replace(/^\s*[-•*–]\s+/, '').trim()).filter(Boolean);
 const planKey = l => l.toLowerCase().replace(/\s+/g, ' ');
-async function syncPlanReminders(rec, choices = new Map()) {
-  if (localStorage.getItem('cf_plan_reminders') === '0') return null;
-  const lines = planLines(rec.plan), keep = new Set(lines.map(planKey));
-  const map = { ...(rec.planReminders || {}) };
-  const bySync = new Map((await DB.all('reminders')).map(r => [r.syncId, r]));
-  let created = 0, removed = 0;
-  for (const [k, syncId] of Object.entries(map)) {
-    if (keep.has(k)) continue;
-    const r = bySync.get(syncId);
-    if (r && !r.done) { await DB.del('reminders', r.id); removed++; }
-    delete map[k];
-  }
-  for (const line of lines) {
-    const k = planKey(line);
-    if (k in map || !choices.has(k)) continue;
-    const time = choices.get(k);
-    if (time == null) { map[k] = 'skipped'; continue; }
-    const syncId = crypto.randomUUID();
-    await DB.put('reminders', {
-      syncId, title: 'Plan: ' + line, time, clientId: rec.clientId,
-      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', repeatDaily: false, done: false,
-    });
-    map[k] = syncId; created++;
-  }
-  return { map, created, removed };
-}
-function planReminderSheet(lines) {
-  return new Promise(res => {
-    const items = lines.map(line => ({ line, time: parsePlanTime(line), skip: false }));
-    const timeVal = ms => toLocalInput(ms).slice(11, 16);
-    const rowHtml = (it, i) => `<div class="prow" data-i="${i}">
-      <p class="ptitle">${esc(it.line)}</p>
-      <p class="pwhen" id="pw${i}"></p>
-      <div class="qchips" role="group" aria-label="Day">
-        <button type="button" class="pchip" data-day="1">Tomorrow</button>
-        <button type="button" class="pchip" data-day="2">In 2 days</button>
-        <button type="button" class="pchip" data-day="mon">Next Monday</button>
-        <button type="button" class="pchip" data-skip="1">No reminder</button>
-      </div>
-      <div class="qchips" role="group" aria-label="Time of day">
-        <button type="button" class="pchip" data-hour="9">Morning 9am</button>
-        <button type="button" class="pchip" data-hour="12">Midday</button>
-        <button type="button" class="pchip" data-hour="15">Afternoon 3pm</button>
-      </div>
-      <div class="pdt"><input type="date" class="pd" aria-label="Date"><input type="time" class="pt" aria-label="Time"></div>
-    </div>`;
-    const d = openDialog(`<form method="dialog"><h2>Set Plan reminders</h2>
-      <p class="hint">Check the day and time for each one, or tap No reminder.</p>
-      ${items.map(rowHtml).join('')}<p class="err" id="plerr"></p>
-      <div class="row sticky"><button class="btn ghost" value="skip">Skip all</button><button class="btn" value="ok">Set reminders</button></div></form>`, 'sheet');
-    const paint = i => {
-      const it = items[i], row = $(`.prow[data-i="${i}"]`, d);
-      row.classList.toggle('off', it.skip);
-      $('#pw' + i, d).textContent = it.skip ? 'No reminder for this one' : friendlyWhen(it.time);
-      $('.pd', row).value = toDateInput(it.time); $('.pt', row).value = timeVal(it.time);
-      $$('[data-skip]', row).forEach(b => b.setAttribute('aria-pressed', String(it.skip)));
-    };
-    const setDate = (it, fn) => { const t = new Date(it.time); fn(t); it.time = t.getTime(); it.skip = false; };
-    items.forEach((_, i) => paint(i));
-    d.addEventListener('click', e => {
-      const b = e.target.closest('button'); if (!b || !b.closest('.prow')) return;
-      const i = +b.closest('.prow').dataset.i, it = items[i];
-      if (b.dataset.skip) it.skip = !it.skip;
-      else if (b.dataset.day === 'mon') setDate(it, t => { const base = new Date(); t.setFullYear(base.getFullYear(), base.getMonth(), base.getDate() + ((8 - base.getDay()) % 7 || 7)); });
-      else if (b.dataset.day) setDate(it, t => { const base = new Date(); t.setFullYear(base.getFullYear(), base.getMonth(), base.getDate() + +b.dataset.day); });
-      else if (b.dataset.hour) setDate(it, t => t.setHours(+b.dataset.hour, 0, 0, 0));
-      else return;
-      if (navigator.vibrate) navigator.vibrate(8);
-      paint(i);
-    });
-    d.addEventListener('change', e => {
-      const row = e.target.closest('.prow'); if (!row) return;
-      const i = +row.dataset.i, v = new Date($('.pd', row).value + 'T' + ($('.pt', row).value || '09:00')).getTime();
-      if (!isNaN(v)) { items[i].time = v; items[i].skip = false; }
-      paint(i);
-    });
-    $('form', d).addEventListener('submit', e => {
-      const v = e.submitter?.value;
-      if (v === 'skip') { items.forEach(it => it.skip = true); return; }
-      if (v === 'ok' && items.some(it => !it.skip && it.time <= Date.now())) {
-        e.preventDefault(); $('#plerr', d).textContent = 'One of the times has already passed. Pick a time in the future.';
-      }
-    });
-    d.onclose = () => res(d.returnValue ? items : null);
-  });
+function prunePlanDone(planText, planDone) {
+  const keep = new Set(planLines(planText).map(planKey));
+  const out = {};
+  for (const [k, ts] of Object.entries(planDone || {})) if (keep.has(k) && ts) out[k] = ts;
+  return out;
 }
 
 async function noteForm(clientId, noteId) {
@@ -896,7 +929,7 @@ async function noteForm(clientId, noteId) {
   let currentId = n?.id ?? null;
   let deleted = false;
   let chain = Promise.resolve(), saving = null;
-  let planMap = { ...(n?.planReminders || {}) };
+  let planDone = { ...(n?.planDone || {}) };
   let mode = n ? 'review' : 'guide', step = 0;
   const extraNames = [];
   const total = FIELD_KEYS.length;
@@ -908,7 +941,7 @@ async function noteForm(clientId, noteId) {
     rec.visitDate = vals.visitDate || today;
     rec.dateTime = new Date(rec.visitDate + 'T12:00:00').getTime();
     for (const k of FIELD_KEYS) rec[k] = (vals[k] || '').trim();
-    rec.planReminders = planMap;
+    rec.planDone = prunePlanDone(rec.plan, planDone);
     return rec;
   };
   const learnPresent = async str => {
@@ -918,7 +951,7 @@ async function noteForm(clientId, noteId) {
     if (add.length) await DB.put('clients', { ...fresh, knownPresent: [...known, ...add] });
   };
 
-  // Single-write save. The whole final state (including planReminders) is
+  // Single-write save. The whole final state (including planDone) is
   // built before writing; putNote() folds it into the existing row if one
   // already exists for this (clientId, visitDate). No second put.
   const save = (final = false) => {
@@ -929,25 +962,9 @@ async function noteForm(clientId, noteId) {
     if (saving) return saving.then(() => save(final));
     saving = chain.then(async () => {
       if (deleted) return null;
-      if (final) {
-        await learnPresent(rec.present);
-        if (localStorage.getItem('cf_plan_reminders') !== '0') {
-          const fresh = planLines(rec.plan).filter(l => !(planKey(l) in planMap));
-          const choices = new Map();
-          if (fresh.length) {
-            const picked = await planReminderSheet(fresh);
-            if (picked) for (const it of picked) choices.set(planKey(it.line), it.skip ? null : it.time);
-          }
-          const r = await syncPlanReminders(rec, choices);
-          if (r) {
-            planMap = r.map; rec.planReminders = r.map;
-            if (r.created) toast(`${r.created} reminder${r.created === 1 ? '' : 's'} set from Plan`, { label: 'View', fn: () => { location.hash = '#/reminders'; } });
-            else if (r.removed) toast('Plan reminders updated.');
-          }
-        }
-      }
+      if (final) await learnPresent(rec.present);
       const { id, rec: stored } = await putNote(rec);
-      currentId = id; rec.id = id;
+      currentId = id; rec.id = id; planDone = { ...(stored.planDone || {}) };
       const del = $('#delnote'); if (del) del.hidden = false;
       return stored;
     }).finally(() => { saving = null; });
@@ -958,12 +975,6 @@ async function noteForm(clientId, noteId) {
   const change = (k, v) => { vals[k] = v; };
   const flush = () => chain;
   const onHide = () => {};
-
-  const remindBtn = async () => {
-    const rec = build();
-    if (!planLines(rec.plan).some(l => !(planKey(l) in planMap))) { toast('No new Plan bullets to set reminders for.'); return; }
-    await save(true);
-  };
 
   document.addEventListener('visibilitychange', onHide); window.addEventListener('pagehide', flush);
   leaveNote = () => { document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', flush); return flush(); };
@@ -986,8 +997,7 @@ async function noteForm(clientId, noteId) {
       body = `${orbHtml}<input id="g-in" type="text" autocomplete="off" placeholder="e.g. first home visit" value="${esc(vals[key])}">`;
     } else {
       body = `${orbHtml}<textarea id="g-in" rows="6" placeholder="Your words appear here, one bullet per line. You can edit them.">${esc(vals[key])}</textarea>
-        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>
-        ${key === 'plan' ? '<button type="button" class="btn ghost" id="planremind">Set reminders from Plan</button>' : ''}`;
+        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>`;
     }
     app.innerHTML = `${head('New note', `#/client/${clientId}`)}
       <p class="sub">${esc(c.name)}</p>
@@ -1002,7 +1012,6 @@ async function noteForm(clientId, noteId) {
     nextBtn.onclick = () => { if (step < total - 1) { step++; drawGuide(); } else { mode = 'review'; draw(); } };
     $('#greview').onclick = () => { mode = 'review'; draw(); };
     wire();
-    const pr = $('#planremind'); if (pr) pr.onclick = remindBtn;
     const gi = $('#g-in');
     if (gi) gi.addEventListener('input', () => { change(key, gi.value); syncNext(); });
     const pol = $('#polish'); if (pol) pol.onchange = e => localStorage.setItem('cf_polish', e.target.checked ? '1' : '0');
@@ -1049,7 +1058,6 @@ async function noteForm(clientId, noteId) {
         <div class="sect"><div class="shead"><label for="f-visitDate">Date</label></div><input id="f-visitDate" type="date" required value="${esc(vals.visitDate)}"></div>
         ${HEAD_FIELDS.map(([k, l, ph]) => sect(k, l, `<input id="f-${k}" type="text" autocomplete="off" placeholder="${ph}" value="${esc(vals[k])}">`, k === 'childSighted' ? '<div class="seg" id="yn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>' : '')).join('')}
         ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(vals[k])}</textarea>`)).join('')}
-        <button type="button" class="btn ghost" id="planremind">Set reminders from Plan</button>
         <button class="btn" type="submit">Save note</button>
         <div class="actions"><button type="button" class="btn ghost" id="wordbtn">Save as Word</button><button type="button" class="btn ghost" id="sendbtn">Send to my email</button></div>
       </form>`;
@@ -1082,7 +1090,6 @@ async function noteForm(clientId, noteId) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
     wire(); refresh();
-    const pr = $('#planremind'); if (pr) pr.onclick = remindBtn;
     const ts = $('#tosteps'); if (ts) ts.onclick = () => { mode = 'guide'; step = 0; draw(); };
     $('#nf').onsubmit = async e => { e.preventDefault(); await save(true); location.hash = `#/client/${clientId}`; };
     $('#wordbtn').onclick = async () => {
@@ -1134,7 +1141,17 @@ async function settingsView() {
       </div></section>
           <section class="section card"><h2 style="margin-top:0">Dictation</h2>
       <label class="switchrow compact"><input id="bulletSound" type="checkbox" ${localStorage.getItem('cf_bullet_sound') === '0' ? '' : 'checked'}><span>Tick sound when a bullet is added</span></label>
-      <label class="switchrow compact"><input id="planRem" type="checkbox" ${localStorage.getItem('cf_plan_reminders') === '0' ? '' : 'checked'}><span>Set reminders from Plan bullets</span></label></section>
+      <label class="switchrow compact"><input id="planTasks" type="checkbox" ${localStorage.getItem('cf_plan_tasks') === '0' ? '' : 'checked'}><span>Show Plan bullets in Tasks</span></label>
+      <div style="margin-top:.9rem;padding-top:.8rem;border-top:1px solid var(--line)">
+        <h3 style="margin:0 0 .35rem;font-size:1rem">Māori kupu &amp; custom word fixes</h3>
+        <p class="hint">Built-in rules format your abbreviations (AOD, CAMHS, MOC, FOC, F/U, etc.) and common te reo Māori kupu. Add extra fixes below for local iwi, marae, hapū, or words speech recognition mishears.</p>
+        <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.6rem">
+          <input id="cwFrom" type="text" autocomplete="off" placeholder="Heard as (e.g. far now)" style="flex:1 1 9rem">
+          <input id="cwTo" type="text" autocomplete="off" placeholder="Replace with (e.g. whānau)" style="flex:1 1 9rem">
+          <button class="btn ghost small" id="cwAdd" type="button" style="margin-top:0">Add</button>
+        </div>
+        <ul class="list" id="cwList"></ul>
+      </div></section>
     <section class="section card"><h2 style="margin-top:0">Screen lock</h2>
       <p class="hint">${hasPin() ? 'A PIN is set. Case Flow locks after a minute in the background.' : 'Add a PIN so nobody can open your notes if they pick up your phone. It’s a screen lock, not encryption.'}</p>
       <button class="btn ghost" id="setpin" type="button">${hasPin() ? 'Change PIN' : 'Set a PIN'}</button>
@@ -1165,7 +1182,24 @@ async function settingsView() {
   });
   paintThemePick();
   $('#bulletSound').onchange = e => localStorage.setItem('cf_bullet_sound', e.target.checked ? '1' : '0');
-  $('#planRem').onchange = e => localStorage.setItem('cf_plan_reminders', e.target.checked ? '1' : '0');
+  $('#planTasks').onchange = e => localStorage.setItem('cf_plan_tasks', e.target.checked ? '1' : '0');
+  const paintCustomWords = () => {
+    const words = getCustomWords();
+    $('#cwList').innerHTML = words.map((w, i) => `<li class="row"><div class="grow"><b>${esc(w.from)} → ${esc(w.to)}</b></div><button class="icon-btn" type="button" data-cw="${i}" aria-label="Remove fix">${ICON_TRASH}</button></li>`).join('');
+    $$('[data-cw]').forEach(b => b.onclick = () => {
+      const next = getCustomWords(); next.splice(+b.dataset.cw, 1); saveCustomWords(next); paintCustomWords();
+    });
+  };
+  const addCustomWord = () => {
+    const from = $('#cwFrom').value.trim(), to = $('#cwTo').value.trim();
+    if (!from || !to) { toast('Enter both the misheard phrase and its replacement.'); return; }
+    const next = getCustomWords().filter(w => w.from.toLowerCase() !== from.toLowerCase());
+    next.push({ from, to }); saveCustomWords(next);
+    $('#cwFrom').value = ''; $('#cwTo').value = ''; paintCustomWords(); toast('Word fix saved.');
+  };
+  $('#cwAdd').onclick = addCustomWord;
+  $('#cwTo').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addCustomWord(); } });
+  paintCustomWords();
   $('#themeToggle').onchange = e => {
     const selected = applyTheme(e.target.checked ? 'light' : 'dark');
     localStorage.setItem('cf_theme', selected);
@@ -1204,7 +1238,7 @@ async function settingsView() {
   }
   $('#savemail').onclick = () => { localStorage.setItem('cf_email', $('#mail').value.trim()); toast('Email saved.'); };
   $('#export').onclick = async () => {
-    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), reflection: { quote: localStorage.getItem('cf_aroha_quote') } };
+    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), tasks: getManualTasks(), customWords: getCustomWords() };
     download(`case-flow-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data), 'application/json');
   };
   $('#import').onclick = () => $('#file').click();
@@ -1215,22 +1249,14 @@ async function settingsView() {
       if (d.app !== 'case-flow' || !Array.isArray(d.clients)) throw new Error('bad');
       if (!await confirmBox('Replace everything in Case Flow with this backup?', 'Replace')) return;
       for (const s of ['clients', 'notes', 'reminders']) { await DB.clear(s); for (const o of d[s] || []) await DB.put(s, o); }
-      if (d.reflection?.quote) localStorage.setItem('cf_aroha_quote', d.reflection.quote); else localStorage.removeItem('cf_aroha_quote');
+      if (Array.isArray(d.tasks)) saveManualTasks(d.tasks); else localStorage.removeItem(TASKS_KEY);
+      if (Array.isArray(d.customWords)) saveCustomWords(d.customWords); else localStorage.removeItem(CUSTOM_WORDS_KEY);
       toast('Backup restored.'); location.hash = '#/';
     } catch { toast('That file isn’t a Case Flow backup.'); }
   };
 }
 
-/* ================= AROHA-inspired daily reflection ================= */
-const AROHA_WHakatauki = [
-  { mi: 'He tangata! He tangata! He tangata!', en: 'It is people, it is people, it is people.', note: 'A reminder that people are at the heart of wellbeing.' },
-  { mi: 'Whaowhia te kete mātauranga.', en: 'Fill the basket of knowledge.', note: 'Keep learning and gathering knowledge.' },
-  { mi: 'Mā te wā.', en: 'Time will tell.', note: 'Some things become clear in their own time.' },
-  { mi: 'Kia kaha, kia māia, kia manawanui.', en: 'Be strong, be brave, be steadfast.', note: 'A call to meet difficulty with courage and persistence.' },
-  { mi: 'Ehara taku toa i te toa takitahi, engari he toa takitini.', en: 'My strength is not mine alone; it comes from many.', note: 'Recognise the people and relationships that support us.' },
-  { mi: 'Nāu te rourou, nāku te rourou, ka ora ai te iwi.', en: 'With your food basket and mine, the people will thrive.', note: 'Shared contributions help a community flourish.' },
-  { mi: 'Aroha mai, aroha atu.', en: 'Love received, love returned.', note: 'Care and kindness are reciprocal.' },
-];
+/* ================= Daily theme colours ================= */
 const AROHA_CENTRES = [
   { key: 'sacral', day: 'Monday', name: 'Creativity', color: '#c9803d', gif: 'golden_meditation_loop.gif', focus: 'Feeling, connection, and making space for creative energy.' },
   { key: 'solar', day: 'Tuesday', name: 'Agency', color: '#d3ab3f', gif: 'golden_hex_loop.gif', focus: 'Confidence, choice, and taking purposeful action.' },
@@ -1252,70 +1278,239 @@ function applyDailyColor() {
   return changed;
 }
 applyDailyColor();
-function localDayKey(date = new Date()) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
-function arohaTodayIndex() {
-  const key = 'cf_aroha_quote', today = localDayKey();
-  try {
-    const saved = JSON.parse(localStorage.getItem(key) || 'null');
-    if (saved?.date === today && Number.isInteger(saved.index)) return saved.index % AROHA_WHakatauki.length;
-  } catch { /* use date-based default */ }
-  const day = Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime() / 86400000);
-  return ((day % AROHA_WHakatauki.length) + AROHA_WHakatauki.length) % AROHA_WHakatauki.length;
-}
 
-/* ================= Today ================= */
+/* ================= Follow-up Task Manager ================= */
 const FOLLOW_UP_DAYS = 14;
-const LIST_LIMIT = 8;
+const TASKS_KEY = 'cf_tasks';
+let taskFilter = 'todo';
+let taskClientFilter = 'all';
+function getManualTasks() {
+  try {
+    const list = JSON.parse(localStorage.getItem(TASKS_KEY) || '[]');
+    return Array.isArray(list) ? list.filter(t => t && t.id && typeof t.title === 'string' && t.title.trim()) : [];
+  } catch { return []; }
+}
+function saveManualTasks(list) { localStorage.setItem(TASKS_KEY, JSON.stringify(list)); }
 function agoText(ms) {
   const d = Math.floor((Date.now() - ms) / 86400000);
   return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d < 14 ? `${d} days ago` : `${Math.floor(d / 7)} weeks ago`;
 }
-async function todayView() {
+function fmtDue(dateStr) {
+  if (!dateStr) return { label: '', overdue: false };
+  const todayStr = toDateInput(Date.now());
+  const d = new Date(dateStr + 'T12:00:00');
+  const label = dateStr === todayStr ? 'Due today' : 'Due ' + d.toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short' });
+  return { label, overdue: dateStr <= todayStr };
+}
+function taskDialog(clients, defaultClientId = 0) {
+  return new Promise(res => {
+    const sorted = [...clients].sort((a, b) => a.name.localeCompare(b.name));
+    const d = openDialog(`<form method="dialog"><h2>New follow-up task</h2>
+      <label for="tkTitle">What needs doing</label>
+      <div class="voicefield">
+        <input id="tkTitle" type="text" autocomplete="off" placeholder="e.g. Call MOC to confirm FGC" required>
+        ${micBtn('tkTitle', 'Dictate task')}
+      </div>
+      <label for="tkClient" style="margin-top:.7rem">Client</label>
+      <select id="tkClient" class="tselect">
+        <option value="0"${defaultClientId === 0 ? ' selected' : ''}>General (no client)</option>
+        ${sorted.map(c => `<option value="${c.id}"${c.id === defaultClientId ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}
+      </select>
+      <label for="tkDue" style="margin-top:.7rem">Due date (optional)</label>
+      <input id="tkDue" type="date">
+      <p class="err" id="tkErr"></p>
+      <div class="row"><button class="btn ghost" value="cancel">Cancel</button><button class="btn" value="ok">Add task</button></div></form>`);
+    $$('.mic', d).forEach(b => b.onclick = () => toggleDictation(b, $('#' + b.dataset.for)));
+    $('form', d).addEventListener('submit', e => {
+      if (e.submitter && e.submitter.value === 'cancel') return;
+      const title = $('#tkTitle').value.trim();
+      if (!title) { e.preventDefault(); $('#tkErr').textContent = 'Enter a task first.'; return; }
+      d.dataset.task = JSON.stringify({
+        id: crypto.randomUUID(),
+        title,
+        clientId: Number($('#tkClient').value) || 0,
+        dueDate: $('#tkDue').value || '',
+        createdAt: Date.now(),
+        doneAt: 0,
+      });
+    });
+    d.onclose = () => {
+      stopDictation();
+      if (d.returnValue !== 'ok' || !d.dataset.task) return res(false);
+      const list = getManualTasks();
+      list.unshift(JSON.parse(d.dataset.task));
+      saveManualTasks(list);
+      res(true);
+    };
+  });
+}
+async function tasksView() {
   const now = new Date(), nowMs = now.getTime();
-  const startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(), endMs = startMs + 86400000;
-  const [clients, notes, reminders] = await Promise.all([DB.all('clients'), DB.all('notes'), DB.all('reminders')]);
+  const [clients, notes] = await Promise.all([DB.all('clients'), DB.all('notes')]);
   const byId = Object.fromEntries(clients.map(c => [c.id, c]));
-  const due = reminders
-    .filter(r => (!r.done && r.time < endMs) || (r.done && r.time >= startMs && r.time < endMs))
-    .sort((a, b) => (a.done - b.done) || (a.time - b.time));
-  const drafts = notes
-    .filter(n => byId[n.clientId] && completion(n).done < completion(n).total)
-    .sort((a, b) => b.dateTime - a.dateTime);
+  const showPlanTasks = localStorage.getItem('cf_plan_tasks') !== '0';
+
+  const allTasks = [];
+  if (showPlanTasks) {
+    const sortedNotes = [...notes].filter(n => byId[n.clientId] && n.plan).sort((a, b) => b.dateTime - a.dateTime);
+    for (const n of sortedNotes) {
+      for (const line of planLines(n.plan)) {
+        const key = planKey(line);
+        const doneAt = Number(n.planDone?.[key] || 0);
+        allTasks.push({
+          kind: 'plan', noteId: n.id, clientId: n.clientId,
+          clientName: byId[n.clientId].name, dateTime: n.dateTime,
+          dueDate: '', title: line, key, doneAt,
+        });
+      }
+    }
+  }
+  for (const t of getManualTasks()) {
+    const cid = byId[t.clientId] ? t.clientId : 0;
+    allTasks.push({
+      kind: 'manual', taskId: t.id, clientId: cid,
+      clientName: cid ? byId[cid].name : 'General', dateTime: t.createdAt,
+      dueDate: t.dueDate || '', title: t.title, doneAt: Number(t.doneAt || 0),
+    });
+  }
+
   const lastNote = {};
   for (const n of notes) if (!lastNote[n.clientId] || n.dateTime > lastNote[n.clientId]) lastNote[n.clientId] = n.dateTime;
   const follow = clients
     .filter(c => !lastNote[c.id] || nowMs - lastNote[c.id] > FOLLOW_UP_DAYS * 86400000)
     .sort((a, b) => (lastNote[a.id] ? 0 : 1) - (lastNote[b.id] ? 0 : 1) || (lastNote[a.id] || 0) - (lastNote[b.id] || 0) || a.name.localeCompare(b.name));
-  const q = AROHA_WHakatauki[arohaTodayIndex()];
-  const more = (total, noun) => total > LIST_LIMIT ? `<p class="hint">+ ${total - LIST_LIMIT} more ${noun}</p>` : '';
-  const head2 = (title, n) => `<h2>${title}${n ? ` <span class="pill warn">${n}</span>` : ''}</h2>`;
-  const remRows = due.map(r => {
-    const c = byId[r.clientId];
-    const when = r.time < startMs ? fmtDT(r.time) : new Date(r.time).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: '2-digit' });
-    const href = c ? `#/client/${c.id}` : '#/reminders';
-    return `<li class="row ${r.done ? '' : 'live'}"><a class="grow" href="${href}" style="color:inherit;text-decoration:none"><b>${esc(r.title)}</b><span>${when}${r.repeatDaily ? ' · daily' : ''}${r.done ? ' · alerted' : r.time < startMs ? ' · overdue' : ''}<br>${esc(c ? c.name : 'General')}</span></a></li>`;
-  }).join('');
-  const draftRows = drafts.slice(0, LIST_LIMIT).map(n => {
-    const first = String(n.general || n.presentingNeed || n.korero || '').split(/\r?\n/).find(Boolean) || '';
-    return `<li><a href="#/note/${n.clientId}/${n.id}"><div class="ntop"><span class="when">${esc(byId[n.clientId].name)} · ${fmtD(n.dateTime)}</span>${pill(n)}</div><span class="snip">${esc(first || '(empty note)')}</span></a></li>`;
-  }).join('');
-  const followRows = follow.slice(0, LIST_LIMIT).map(c => {
+
+  const openAll = allTasks.filter(t => !t.doneAt);
+  const doneAll = allTasks.filter(t => !!t.doneAt).sort((a, b) => b.doneAt - a.doneAt);
+
+  const clientIdsInTasks = [...new Set(allTasks.map(t => String(t.clientId)))];
+  if (taskClientFilter !== 'all' && !clientIdsInTasks.includes(taskClientFilter)) taskClientFilter = 'all';
+  const matchClient = t => taskClientFilter === 'all' || String(t.clientId) === taskClientFilter;
+  const openTasks = openAll.filter(matchClient);
+  const doneTasks = doneAll.filter(matchClient);
+
+  const renderTaskRow = (t, showClientInMeta = false) => {
+    const due = fmtDue(t.dueDate);
+    const metaBits = [];
+    if (showClientInMeta) metaBits.push(t.clientName);
+    if (t.doneAt) metaBits.push(`Done ${agoText(t.doneAt)}`);
+    else if (due.label) metaBits.push(`<span class="${due.overdue ? 'due-warn' : ''}">${esc(due.label)}</span>`);
+    if (t.kind === 'plan') metaBits.push(`From Plan · ${fmtD(t.dateTime)}`);
+    const body = t.kind === 'plan'
+      ? `<a class="grow" href="#/note/${t.clientId}/${t.noteId}" style="color:inherit;text-decoration:none"><b>${esc(t.title)}</b><span>${metaBits.join(' · ')}</span></a>`
+      : `<div class="grow"><b>${esc(t.title)}</b><span>${metaBits.join(' · ') || 'Follow-up task'}</span></div>`;
+    const delBtn = t.kind === 'manual'
+      ? `<button type="button" class="icon-btn" data-del-task="${esc(t.taskId)}" aria-label="Delete task">${ICON_TRASH}</button>`
+      : '';
+    return `<li class="row task-row ${t.doneAt ? 'done' : 'live'}">
+      <button type="button" class="task-check" role="checkbox" aria-checked="${t.doneAt ? 'true' : 'false'}"
+        data-kind="${t.kind}" ${t.kind === 'plan' ? `data-note="${t.noteId}" data-key="${esc(t.key)}"` : `data-task="${esc(t.taskId)}"`}
+        aria-label="${esc((t.doneAt ? 'Mark incomplete: ' : 'Mark complete: ') + t.title)}">${ICON_CHECK}</button>
+      ${body}${delBtn}
+    </li>`;
+  };
+
+  let listHtml = '';
+  if (taskFilter === 'todo') {
+    if (!openTasks.length) {
+      listHtml = `<p class="empty">${openAll.length ? 'No open tasks for this client.' : 'No open follow-up tasks. Add one above or add bullets to a note’s Plan section.'}</p>`;
+    } else {
+      const groups = new Map();
+      for (const t of openTasks) {
+        const gid = String(t.clientId);
+        if (!groups.has(gid)) groups.set(gid, { clientId: t.clientId, clientName: t.clientName, items: [] });
+        groups.get(gid).items.push(t);
+      }
+      const sortedGroups = [...groups.values()].sort((a, b) => {
+        if (a.clientId === 0) return 1;
+        if (b.clientId === 0) return -1;
+        const aOver = !lastNote[a.clientId] || nowMs - lastNote[a.clientId] > FOLLOW_UP_DAYS * 86400000 ? 0 : 1;
+        const bOver = !lastNote[b.clientId] || nowMs - lastNote[b.clientId] > FOLLOW_UP_DAYS * 86400000 ? 0 : 1;
+        return aOver - bOver || a.clientName.localeCompare(b.clientName);
+      });
+      for (const g of sortedGroups) {
+        g.items.sort((a, b) => (a.dueDate || '9999').localeCompare(b.dueDate || '9999') || b.dateTime - a.dateTime);
+      }
+      listHtml = sortedGroups.map(g => {
+        const cid = g.clientId;
+        const last = cid ? lastNote[cid] : 0;
+        const overdue = cid && (!last || nowMs - last > FOLLOW_UP_DAYS * 86400000);
+        const sub = !cid ? 'Not linked to a client' : last ? `Last note ${agoText(last)}` : 'No notes yet';
+        const header = cid
+          ? `<div class="tgroup-head"><a href="#/client/${cid}" class="tgroup-name"><strong>${esc(g.clientName)}</strong><span class="${overdue ? 'due-warn' : ''}">${sub}</span></a><button type="button" class="btn ghost small" data-add-for="${cid}">+ Task</button></div>`
+          : `<div class="tgroup-head"><div class="tgroup-name"><strong>General</strong><span>${sub}</span></div></div>`;
+        return `<section class="tgroup">${header}<ul class="list">${g.items.map(t => renderTaskRow(t, false)).join('')}</ul></section>`;
+      }).join('');
+    }
+  } else {
+    const manualDoneCount = doneTasks.filter(t => t.kind === 'manual').length;
+    listHtml = doneTasks.length
+      ? `${manualDoneCount ? '<div class="actions" style="margin:0 0 .8rem"><button type="button" class="btn ghost small" id="clearDone">Clear completed manual tasks</button></div>' : ''}<ul class="list">${doneTasks.map(t => renderTaskRow(t, true)).join('')}</ul>`
+      : '<p class="empty">No completed tasks yet.</p>';
+  }
+
+  const followRows = follow.map(c => {
     const sub = lastNote[c.id] ? `Last note ${agoText(lastNote[c.id])}` : 'No notes yet';
-    return `<li><a class="crow" href="#/client/${c.id}"><span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span><span class="cmeta"><strong>${esc(c.name)}</strong><span>${sub}</span></span></a></li>`;
+    return `<li class="row"><a class="crow grow" href="#/client/${c.id}" style="border:0;padding:0;box-shadow:none;background:none"><span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span><span class="cmeta"><strong>${esc(c.name)}</strong><span>${sub}</span></span></a><a class="btn ghost small" href="#/note/${c.id}/new">+ Note</a></li>`;
   }).join('');
-  const allClear = !due.length && !drafts.length && !follow.length;
-  app.innerHTML = `<header class="hero"><h1>Today</h1><p>${now.toLocaleDateString('en-NZ', { weekday: 'long', day: 'numeric', month: 'long' })}</p></header>
-    <section class="section card"><p><strong>${esc(q.mi)}</strong></p><p>${esc(q.en)}</p><p class="hint">${esc(q.note)}</p></section>
-    ${allClear ? '<p class="empty">All clear. Nothing due, no drafts, and no one waiting on a follow-up.</p>' : ''}
-    <section class="section">${head2('Reminders due', due.filter(r => !r.done).length)}
-      ${due.length ? `<ul class="list">${remRows}</ul>` : '<p class="empty">Nothing due today.</p>'}</section>
-    <section class="section">${head2('Notes to finish', drafts.length)}
-      ${drafts.length ? `<ul class="list">${draftRows}</ul>${more(drafts.length, 'notes')}` : '<p class="empty">No draft notes.</p>'}</section>
-    <section class="section">${head2('To follow up', follow.length)}
-      <p class="hint">Clients with no note in the last ${FOLLOW_UP_DAYS} days.</p>
-      ${follow.length ? `<ul class="list">${followRows}</ul>${more(follow.length, 'clients')}` : '<p class="empty">Everyone has been seen recently.</p>'}</section>`;
+
+  const summaryBits = [];
+  if (openAll.length) summaryBits.push(`${openAll.length} to do`);
+  if (follow.length) summaryBits.push(`${follow.length} overdue for contact`);
+  const clientFilterHtml = clientIdsInTasks.length > 1
+    ? `<select id="taskClient" class="tselect" aria-label="Filter by client">
+        <option value="all"${taskClientFilter === 'all' ? ' selected' : ''}>All clients</option>
+        ${clientIdsInTasks.sort((a, b) => (a === '0' ? 1 : b === '0' ? -1 : (byId[a]?.name || '').localeCompare(byId[b]?.name || ''))).map(id => `<option value="${id}"${taskClientFilter === id ? ' selected' : ''}>${esc(id === '0' ? 'General' : (byId[id]?.name || 'Client'))}</option>`).join('')}
+      </select>`
+    : '';
+
+  app.innerHTML = `<header class="hero"><h1>Tasks</h1><p>${summaryBits.length ? summaryBits.join(' · ') : 'All caught up'}</p></header>
+    <div class="task-bar">
+      <button type="button" class="btn" id="newTask">+ Add task</button>
+      <div class="seg" role="tablist" aria-label="Task status">
+        <button type="button" role="tab" aria-selected="${taskFilter === 'todo'}" data-tfilter="todo">To do (${openAll.length})</button>
+        <button type="button" role="tab" aria-selected="${taskFilter === 'done'}" data-tfilter="done">Done (${doneAll.length})</button>
+      </div>
+    </div>
+    ${clientFilterHtml ? `<div style="margin-bottom:.9rem">${clientFilterHtml}</div>` : ''}
+    ${listHtml}
+    ${taskFilter === 'todo' && taskClientFilter === 'all' && follow.length ? `<section class="section"><h2>Clients due for contact <span class="pill warn">${follow.length}</span></h2>
+      <p class="hint">No note in the last ${FOLLOW_UP_DAYS} days.</p>
+      <ul class="list">${followRows}</ul></section>` : ''}`;
+
+  $('#newTask').onclick = async () => { if (await taskDialog(clients, taskClientFilter !== 'all' ? +taskClientFilter : 0)) tasksView(); };
+  $$('[data-add-for]').forEach(b => b.onclick = async () => { if (await taskDialog(clients, +b.dataset.addFor)) tasksView(); });
+  $$('[data-tfilter]').forEach(b => b.onclick = () => { taskFilter = b.dataset.tfilter; tasksView(); });
+  const cf = $('#taskClient'); if (cf) cf.onchange = () => { taskClientFilter = cf.value; tasksView(); };
+  const cd = $('#clearDone');
+  if (cd) cd.onclick = () => {
+    saveManualTasks(getManualTasks().filter(t => !t.doneAt || (taskClientFilter !== 'all' && String(t.clientId || 0) !== taskClientFilter)));
+    tasksView();
+  };
+  $$('.task-check').forEach(b => b.onclick = async () => {
+    if (navigator.vibrate) navigator.vibrate(8);
+    if (b.dataset.kind === 'plan') {
+      const note = await DB.get('notes', +b.dataset.note);
+      if (!note) return;
+      const key = b.dataset.key;
+      const nextDone = { ...(note.planDone || {}) };
+      if (nextDone[key]) delete nextDone[key];
+      else nextDone[key] = Date.now();
+      note.planDone = prunePlanDone(note.plan, nextDone);
+      await DB.put('notes', note);
+    } else {
+      const list = getManualTasks();
+      const t = list.find(x => x.id === b.dataset.task);
+      if (!t) return;
+      t.doneAt = t.doneAt ? 0 : Date.now();
+      saveManualTasks(list);
+    }
+    tasksView();
+  });
+  $$('[data-del-task]').forEach(b => b.onclick = () => {
+    saveManualTasks(getManualTasks().filter(t => t.id !== b.dataset.delTask));
+    tasksView();
+  });
 }
 
 /* ================= Router ================= */
@@ -1326,7 +1521,7 @@ const routes = [
   [/^#\/client\/(\d+)\/edit$/, m => clientForm(+m[1])],
   [/^#\/note\/(\d+)\/(new|\d+)$/, m => noteForm(+m[1], m[2] === 'new' ? null : +m[2])],
   [/^#\/reminders$/, () => remindersView()],
-  [/^#\/(?:today|aroha)$/, () => todayView()],
+  [/^#\/(?:today|aroha|tasks)$/, () => tasksView()],
   [/^#\/settings$/, () => settingsView()],
 ];
 async function route() {
@@ -1336,8 +1531,8 @@ async function route() {
   stopDictation();
   const h = location.hash || '#/';
   for (const [re, fn] of routes) { const m = h.match(re); if (m) { await fn(m); break; } }
-  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : (h.startsWith('#/today') || h.startsWith('#/aroha')) ? 'today' : 'clients';
-  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab || (tab === 'today' && a.dataset.tab === 'aroha')));
+  const tab = h.startsWith('#/reminders') ? 'reminders' : h.startsWith('#/settings') ? 'settings' : (h.startsWith('#/today') || h.startsWith('#/aroha') || h.startsWith('#/tasks')) ? 'tasks' : 'clients';
+  $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
   app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter');
   window.scrollTo(0, 0);
 }
@@ -1360,6 +1555,6 @@ window.addEventListener('hashchange', route);
   setInterval(checkReminders, 15000);
   setInterval(() => {
     applyDailyColor();
-    if (!locked && ['#/today', '#/aroha'].includes(location.hash) && !$('dialog[open]') !== null) todayView();
+    if (!locked && ['#/today', '#/aroha', '#/tasks'].includes(location.hash) && !$('dialog[open]')) tasksView();
   }, 60000);
 })();

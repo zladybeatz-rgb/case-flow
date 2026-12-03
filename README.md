@@ -26,8 +26,8 @@ Runs in the browser and installs to your phone's home screen. Without cloud setu
 - The last step opens a Review screen with everything editable, then Save note, Save as Word, or Send to my email. Opening an old note goes straight to Review.
 - "Professional wording" tidies casual speech into note-style language (fixed rules on your phone, not AI). Untick it to keep your exact words.
 
-## Daily reflection companion
-- The Aroha tab includes a daily whakataukī with a te reo Māori and English reading, read-aloud support, a seven-day reflection pathway, a local practice streak, and an optional guided session.
+## Follow-up tasks
+- The Tasks tab works as a follow-up task manager grouped by client: bullets from each note's **Plan** section appear automatically alongside any follow-up tasks you add directly and clients due for contact (14+ days since their last note).
 - The lunar display is an approximate astronomical moon phase, not a local maramataka calendar. Maramataka names and practices vary by iwi and rohe; follow local knowledge.
 - Reflection progress stays on this device and is included in Case Flow backups. The centre pathway is a contemporary reflection model inspired by AROHA, not a universal Māori framework.
 - The animated background GIF and color follow the current weekday centre in AROHA when online. Without a connection, the day-colored background remains.
