@@ -539,6 +539,34 @@ const ABBR_RULES = [
   [/\ba\s*\/\s*p\b/gi, 'A/P'],
   [/\bc\s*\/\s*n\b/gi, 'C/N'],
 ];
+/* Spoken forms: full phrases and letter names -> abbreviations (from NZ Social Work Abbreviations list) */
+const ABBR_PHRASES = [
+  ['mother of (?:the )?child', 'MOC'], ['father of (?:the )?child', 'FOC'], ['parent of (?:the )?child', 'POP'],
+  ['family group conference', 'FGC'], ['alcohol and (?:other )?drugs?', 'AOD'], ['alcohol (?:&|and) other drug', 'AOD'],
+  ['child and adolescent mental health(?: services?)?', 'CAMHS'], ['child,? young person', 'CYP'],
+  ['child,? youth and family(?: services)?', 'CYFS'], ['district health board', 'DHB'], ['family harm', 'FH'],
+  ['family of origin', 'FOO'], ['key result area', 'KRA'], ['ministry of social development', 'MSD'],
+  ['no further action', 'NFA'], ['social workers? registration board', 'SWRB'], ['work and income(?: new zealand)?', 'WINZ'],
+  ['young person', 'YP'], ['social worker', 'SW'], ['general practitioner', 'GP'],
+  ['did not keep (?:the |an? )?appointment', 'DNKA'], ['did not attend', 'DNA'],
+  ['maternal grandmother', 'MGM'], ['maternal grandfather', 'MGF'], ['paternal grandmother', 'PGM'], ['paternal grandfather', 'PGF'],
+  ['follow[- ]up', 'F/U'], ['action plan', 'A/P'], ['case note', 'C/N'], ['home visit', 'HV'],
+].map(([ph, ab]) => [new RegExp(`\\b${ph}\\b`, 'gi'), ab]);
+const LETTER_NAMES = {
+  A: 'ay|a', B: 'bee|b', C: 'see|sea|c', D: 'dee|d', E: 'ee|e', F: 'eff|f', G: 'gee|g', H: 'aitch|h', I: 'eye|i', J: 'jay|j',
+  K: 'kay|k', L: 'el|l', M: 'em|m', N: 'en|n', O: 'oh|o', P: 'pee|p', Q: 'queue|q', R: 'are|r', S: 'ess|s', T: 'tee|t',
+  U: 'you|u', V: 'vee|v', W: 'double you|double u|w', X: 'ex|x', Y: 'why|y', Z: 'zed|zee|z',
+};
+const ABBR_LETTER_NAME_RULES = ACRONYMS.filter(a => a.length >= 2 && a !== 'OT')
+  .map(a => [new RegExp(`\\b${a.split('').map(ch => `(?:${LETTER_NAMES[ch]})`).join('[\\s.,-]+')}\\b`, 'gi'), a]);
+function applyAbbreviations(text) {
+  let t = String(text);
+  for (const [re, rep] of ABBR_PHRASES) t = t.replace(re, rep);
+  for (const [re, rep] of ABBR_RULES) t = t.replace(re, rep);
+  for (const [re, rep] of ABBR_LETTER_NAME_RULES) t = t.replace(re, rep);
+  t = t.replace(/\bo[\s.]+t\b/gi, 'OT').replace(/\boh\s+tee\b/gi, 'OT').replace(/\bp[\s.]+o[\s.]+p\b/gi, 'POP');
+  return t;
+}
 const MAORI_RULES = [
   [/\bwh[aā]nau ora\b/gi, 'Whānau Ora'],
   [/\bk[aā]inga ora\b/gi, 'Kāinga Ora'],
@@ -656,7 +684,7 @@ function applyMaoriAndCustom(text, capFirst = false) {
   if (localStorage.getItem('cf_maori_boost') === '1') {
     for (const [re, rep] of MAORI_SOUNDALIKE_RULES) t = t.replace(re, rep);
   }
-  t = t.trim();
+  t = applyAbbreviations(t).trim();
   return capFirst && t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 }
 function professionalise(text, capFirst = true) {
