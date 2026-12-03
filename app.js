@@ -6,6 +6,32 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
+
+/* Mobile fit: stop dictated text from widening boxes off-screen */
+(function injectFitCss() {
+  if (document.getElementById('cf-fit-css')) return;
+  const st = document.createElement('style'); st.id = 'cf-fit-css';
+  st.textContent = `
+    html, body { max-width: 100%; overflow-x: hidden; }
+    #app, #app .card, #app .gstep, #app .sect, #app .shead, #app .padd,
+    #app .fixlast, #app .fixlast > span, #app section, #app div { min-width: 0; }
+    #app input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+    #app textarea, #app select {
+      max-width: 100%; box-sizing: border-box; min-width: 0;
+      font-size: max(16px, 1em); /* stops iOS zooming the page on focus */
+    }
+    #app textarea { overflow-wrap: anywhere; word-break: break-word; resize: vertical; }
+    #app .padd input { flex: 1 1 0; }
+    #app .fixlast { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; max-width: 100%; }
+    #app .fixlast > span { flex: 1 1 12rem; overflow-wrap: anywhere; word-break: break-word; }
+    #listening {
+      max-width: calc(100vw - 1.5rem); box-sizing: border-box;
+      white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+  `;
+  document.head.appendChild(st);
+})();
 function applyTheme(theme = localStorage.getItem('cf_theme') || 'dark') {
   const selected = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = selected;
@@ -79,7 +105,7 @@ function showLastHeard(ta, raw) {
   if (!bar) return;
   bar.hidden = !raw;
   const txt = $('#fixlastText');
-  if (txt) txt.textContent = raw;
+  if (txt) txt.textContent = raw && raw.length > 120 ? '…' + raw.slice(-120) : raw;
 }
 function insertAtCursor(el, word) {
   if (!el) return;
@@ -422,7 +448,7 @@ function toggleDictation(btn, ta) {
           setStatus('Listening… tap the red mic to stop');
         } else interim += e.results[i][0].transcript;
       }
-      if (interim) setStatus('Hearing: ' + interim.trim());
+      if (interim) { const h = interim.trim(); setStatus('Hearing: ' + (h.length > 90 ? '…' + h.slice(-90) : h)); }
     };
     rec.onspeechstart = () => { l.lastActivity = Date.now(); };
     rec.onerror = e => {
