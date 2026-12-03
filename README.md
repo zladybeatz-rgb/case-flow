@@ -28,13 +28,10 @@ Runs in the browser and installs to your phone's home screen. Without cloud setu
 
 ## Follow-up tasks
 - The Tasks tab works as a follow-up task manager grouped by client: bullets from each note's **Plan** section appear automatically alongside any follow-up tasks you add directly and clients due for contact (14+ days since their last note).
-- The lunar display is an approximate astronomical moon phase, not a local maramataka calendar. Maramataka names and practices vary by iwi and rohe; follow local knowledge.
-- Reflection progress stays on this device and is included in Case Flow backups. The centre pathway is a contemporary reflection model inspired by AROHA, not a universal Māori framework.
-- The animated background GIF and color follow the current weekday centre in AROHA when online. Without a connection, the day-colored background remains.
-- Expand “Explore the full AROHA experience” to use AROHA’s original interactive resource inside the tab. It requires an internet connection; the daily reflection tools work offline.
 
-## Appearance
-- Choose dark or light appearance in Settings. Case Flow remembers the choice on this device. The accent and softly tinted page/card backgrounds follow AROHA’s centre for the current weekday and update while the app is open.
+## Appearance & theme unlocks
+- Case Flow defaults to plain dark appearance (switchable to light in Settings).
+- Open Case Flow on each weekday to unlock that day's background theme. Once all 7 weekday themes are unlocked, **Auto (Changes daily)** and **Custom photo/GIF** backgrounds unlock in Settings.
 
 ## Completion indicator
 - The note screen shows a live "x of 9" bar and tappable section chips that tick off as you fill them in (tap a chip to jump to that section).

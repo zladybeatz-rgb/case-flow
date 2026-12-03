@@ -1,6 +1,6 @@
 :root {
   --bg: color-mix(in srgb, var(--day-color) 20%, #08090f); --surface: color-mix(in srgb, var(--day-color) 14%, #12141d); --ink: #f2ede0; --muted: #a7a6a1;
-  --day-color: #cf9d4e; --day-gif: url("https://qwintzbeatz.github.io/AROHA/meditation_loop.gif");
+  --day-color: #cf9d4e; --day-gif: none;
   --brand: var(--day-color); --brand-ink: #08090f; --soft: color-mix(in srgb, var(--day-color) 14%, #20212a); --line: rgba(242,237,224,.13);
   --warn: #e8bd64; --warn-bg: #2d2617; --danger: #d86b62;
   --serif: "Fraunces", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
@@ -510,3 +510,28 @@ html[data-theme="light"] .tselect { background: color-mix(in srgb, var(--day-col
 .task-check[aria-checked="true"] { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
 .task-row.done { opacity: .68; }
 .task-row.done .grow b { text-decoration: line-through; }
+
+/* Plain dark/light default when no custom theme is active */
+html[data-day-color="default"] { --bg: #08090f; --surface: #12141d; --soft: #20212a; }
+html[data-day-color="default"] body::before { display: none; }
+html[data-theme="light"][data-day-color="default"] { --bg: #f3efe5; --surface: #fffdf8; --soft: #ece5d7; }
+
+/* Te Reo kupu quick-insert bar & fix-last-word bar */
+.kupubar { width: 100%; padding: .2rem 0; }
+.chip.kupu { background: var(--soft); color: var(--brand); border-color: color-mix(in srgb, var(--brand) 30%, var(--line)); }
+.kupu-card { padding: .7rem .9rem; }
+.fixlast { display: flex; align-items: center; justify-content: space-between; gap: .6rem; width: 100%; background: var(--warn-bg); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); border-radius: 12px; padding: .45rem .7rem; margin-top: .4rem; font-size: .88rem; }
+.fixlast span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fixlast .btn { margin: 0; flex: none; min-height: 36px; }
+
+/* Theme unlock grid */
+.theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: .6rem; margin-top: .6rem; }
+.theme-tile { padding: 0; border: 2px solid transparent; border-radius: 14px; background: none; color: inherit; font: inherit; text-align: center; cursor: pointer; }
+.theme-tile small { display: block; padding: .25rem .1rem; }
+.theme-preview { display: flex; align-items: center; justify-content: center; height: 72px; border-radius: 10px; font-weight: 600; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.6); }
+.theme-plain { background: #12141d; border: 1px solid var(--line); text-shadow: none; }
+html[data-theme="light"] .theme-plain { background: #fffdf8; color: #22212a; }
+.theme-custom { background: var(--soft); color: var(--ink); border: 1px dashed var(--line); text-shadow: none; }
+.theme-preview-img { display: block; width: 100%; height: 72px; object-fit: cover; border-radius: 10px; }
+.theme-tile.locked-tile { opacity: .5; }
+.theme-tile.locked-tile .theme-preview-img { filter: grayscale(.8); }

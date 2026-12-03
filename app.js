@@ -72,13 +72,38 @@ function bulletCue(ta, added) {
     o.connect(g); g.connect(cueCtx.destination); o.start(t); o.stop(t + 0.14);
   } catch { /* ignore */ }
 }
+let lastDictation = null;
+function showLastHeard(ta, raw) {
+  lastDictation = { raw, ta, targetId: ta.id || '' };
+  const bar = $('#fixlast');
+  if (!bar) return;
+  bar.hidden = !raw;
+  const txt = $('#fixlastText');
+  if (txt) txt.textContent = raw;
+}
+function insertAtCursor(el, word) {
+  if (!el) return;
+  const val = el.value || '';
+  const start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+  const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
+  const before = val.slice(0, start), after = val.slice(end);
+  const needSpaceBefore = before.length > 0 && !/[\s\n(\["'“]$/.test(before);
+  const needSpaceAfter = after.length > 0 && !/^[\s\n.,;:!?)\]"'”]/.test(after);
+  const ins = (needSpaceBefore ? ' ' : '') + word + (needSpaceAfter ? ' ' : '');
+  el.value = before + ins + after;
+  const pos = before.length + ins.length;
+  try { el.setSelectionRange(pos, pos); } catch { /* ignore */ }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.focus();
+}
 function addSpoken(ta, text) {
   const t = (text || '').trim(); if (!t) return;
   const notify = () => ta.dispatchEvent(new Event('input', { bubbles: true }));
   const polish = localStorage.getItem('cf_polish') !== '0';
   if (ta.tagName !== 'TEXTAREA') {
-    const cleaned = polish ? professionalise(t, !ta.value.trim()) : (ta.value.trim() ? t : t.charAt(0).toUpperCase() + t.slice(1));
+    const cleaned = polish ? professionalise(t, !ta.value.trim()) : applyMaoriAndCustom(t, !ta.value.trim());
     ta.value = ta.value.trim() ? appendText(ta.value, cleaned) : cleaned;
+    showLastHeard(ta, t);
     notify(); return;
   }
   let added = 0;
@@ -87,12 +112,13 @@ function addSpoken(ta, text) {
       for (let p of breakLong(sent.trim())) {
         p = p.replace(/\b(?:um+|uh+|erm)\b[,]?\s*/gi, '').replace(/^[,;:\s]+|[.!?,;:\s]+$/g, '').trim();
         if (p.length < 2) continue;
-        p = polish ? professionalise(p) : p.charAt(0).toUpperCase() + p.slice(1);
+        p = polish ? professionalise(p) : applyMaoriAndCustom(p, true);
         ta.value = ta.value.trim() ? ta.value.replace(/\s+$/, '') + '\n' + p : p;
         added++;
       }
     }
   }
+  showLastHeard(ta, t);
   if (added) bulletCue(ta, added);
   notify();
 }
@@ -117,18 +143,24 @@ function toast(msg, action) {
 /* ================= Storage (IndexedDB, on this device only) ================= */
 let H;
 const dbReady = new Promise((res, rej) => {
-  const rq = indexedDB.open('caseflow', 1);
+  const rq = indexedDB.open('caseflow', 2);
   rq.onupgradeneeded = () => {
     const db = rq.result;
-    db.createObjectStore('clients', { keyPath: 'id', autoIncrement: true });
-    db.createObjectStore('notes', { keyPath: 'id', autoIncrement: true }).createIndex('clientId', 'clientId');
-    db.createObjectStore('reminders', { keyPath: 'id', autoIncrement: true });
+    if (!db.objectStoreNames.contains('clients')) db.createObjectStore('clients', { keyPath: 'id', autoIncrement: true });
+    if (!db.objectStoreNames.contains('notes')) db.createObjectStore('notes', { keyPath: 'id', autoIncrement: true }).createIndex('clientId', 'clientId');
+    if (!db.objectStoreNames.contains('reminders')) db.createObjectStore('reminders', { keyPath: 'id', autoIncrement: true });
+    if (!db.objectStoreNames.contains('assets')) db.createObjectStore('assets', { keyPath: 'key' });
   };
   rq.onsuccess = () => { H = rq.result; res(); };
   rq.onerror = () => rej(rq.error);
 });
 const st = (n, m = 'readonly') => H.transaction(n, m).objectStore(n);
 const wrap = rq => new Promise((res, rej) => { rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error); });
+const ASSETS = {
+  get: key => H ? wrap(st('assets').get(key)).then(r => r?.value ?? null).catch(() => null) : Promise.resolve(null),
+  put: (key, value) => H ? wrap(st('assets', 'readwrite').put({ key, value })) : Promise.resolve(),
+  del: key => H ? wrap(st('assets', 'readwrite').delete(key)) : Promise.resolve(),
+};
 const DB = {
   all: n => wrap(st(n).getAll()),
   get: (n, id) => wrap(st(n).get(id)),
@@ -535,6 +567,29 @@ const MAORI_RULES = [
   [/\b(?:manuhiri|manuheeri)\b/gi, keepCase('manuhiri')],
 ];
 
+const KUPU_BAR = [
+  'whānau', 'tamariki', 'pēpi', 'mokopuna', 'kōrero', 'kaupapa', 'karakia', 'marae',
+  'kaumātua', 'wairua', 'tikanga', 'manaakitanga', 'whakawhanaungatanga', 'hapū', 'iwi',
+  'Oranga Tamariki', 'Te Whatu Ora', 'Kāinga Ora',
+];
+const MAORI_SOUNDALIKE_RULES = [
+  [/\b(?:far now|farno|funnel)\b/gi, keepCase('whānau')],
+  [/\b(?:my eye|mirai|marai)\b/gi, keepCase('marae')],
+  [/\b(?:tommy ricky|tammy ricky|tummy ricky)\b/gi, keepCase('tamariki')],
+  [/\b(?:cow papa|co papa)\b/gi, keepCase('kaupapa')],
+  [/\b(?:carry kia|kara kia|car a kia)\b/gi, keepCase('karakia')],
+  [/\b(?:peppy|pay pea)\b/gi, keepCase('pēpi')],
+  [/\b(?:core arrow|co arrow)\b/gi, keepCase('kōrero')],
+  [/\b(?:why rua|wire rua)\b/gi, keepCase('wairua')],
+  [/\b(?:tea tree|te treaty)\b/gi, 'Te Tiriti'],
+  [/\b(?:mock o puna|mock up una|mocha puna)\b/gi, keepCase('mokopuna')],
+  [/\b(?:cow matua|cow mature)\b/gi, keepCase('kaumātua')],
+  [/\b(?:man a ki tanga|mana key tanga)\b/gi, keepCase('manaakitanga')],
+  [/\b(?:ko hanga|co hanger)\b/gi, keepCase('kōhanga')],
+  [/\bhooey\b/gi, keepCase('hui')],
+  [/\b(?:tangy|tongi)\b/gi, keepCase('tangi')],
+];
+
 const POLISH_RULES = [
   [/\b(?:um+|uh+|erm|you know|kind of|sort of|kinda|sorta|basically|literally|pretty much|really)\b[,]?\s*/gi, ''],
   [/\bgonna\b/gi, 'going to'], [/\bwanna\b/gi, 'want to'], [/\bgotta\b/gi, 'have to'],
@@ -560,11 +615,10 @@ const POLISH_RULES = [
   [/\b(?:looked|looks|seemed|seems)\s+(?=(?:well|happy|healthy|content|settled|tired|upset|calm|unwell|clean|comfortable|sad|anxious|relaxed|distressed|engaged|good|fine|ok|okay)\b)/gi, 'appeared '],
   [/\blooked like\b/gi, 'appeared to be'], [/\btalked about\b/gi, 'discussed'], [/\ba bit\b/gi, 'somewhat'],
   [/\bfamily start\b/gi, 'Family Start'], [/\bplunket\b/gi, 'Plunket'],
-  ...MAORI_RULES,
   ...ABBR_RULES,
   [/\bSW SW\b/g, 'SW'], [/\s{2,}/g, ' '], [/\s+([,.;])/g, '$1'],
 ];
-function professionalise(text, capFirst = true) {
+function applyMaoriAndCustom(text, capFirst = false) {
   let t = String(text);
   const sep = 'A-Za-z0-9\\u00C0-\\u024F\\u1E00-\\u1EFF';
   for (const { from, to } of getCustomWords()) {
@@ -572,9 +626,51 @@ function professionalise(text, capFirst = true) {
     if (!f || !r) continue;
     t = t.replace(new RegExp(`(^|[^${sep}])${escReg(f)}(?=[^${sep}]|$)`, 'gi'), (_, p1) => p1 + r);
   }
-  for (const [re, rep] of POLISH_RULES) t = t.replace(re, rep);
-  t = t.trim().replace(/^[,;\s]+/, '');
+  for (const [re, rep] of MAORI_RULES) t = t.replace(re, rep);
+  if (localStorage.getItem('cf_maori_boost') === '1') {
+    for (const [re, rep] of MAORI_SOUNDALIKE_RULES) t = t.replace(re, rep);
+  }
+  t = t.trim();
   return capFirst && t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
+}
+function professionalise(text, capFirst = true) {
+  let t = applyMaoriAndCustom(text, false);
+  for (const [re, rep] of POLISH_RULES) t = t.replace(re, rep);
+  t = applyMaoriAndCustom(t, false).trim().replace(/^[,;\s]+/, '');
+  return capFirst && t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
+}
+function fixWordDialog(rawPhrase, ta) {
+  return new Promise(res => {
+    const d = openDialog(`<form method="dialog"><h2>Fix misheard word</h2>
+      <p class="hint">Trim to just the misheard word(s), then pick or type the Māori kupu.</p>
+      <label for="fxFrom">Heard as</label>
+      <input id="fxFrom" type="text" autocomplete="off" value="${esc(rawPhrase)}" required>
+      <label for="fxTo" style="margin-top:.6rem">Replace with</label>
+      <input id="fxTo" type="text" autocomplete="off" placeholder="e.g. whānau" required>
+      <div class="chips kupubar" style="margin-top:.6rem">${KUPU_BAR.map(k => `<button type="button" class="chip kupu" data-fk="${esc(k)}">${esc(k)}</button>`).join('')}</div>
+      <p class="err" id="fxErr"></p>
+      <div class="row"><button class="btn ghost" value="cancel">Cancel</button><button class="btn" value="ok">Save &amp; fix</button></div></form>`);
+    $$('[data-fk]', d).forEach(b => b.onclick = () => { $('#fxTo', d).value = b.dataset.fk; });
+    $('form', d).addEventListener('submit', e => {
+      if (e.submitter && e.submitter.value === 'cancel') return;
+      if (!$('#fxFrom', d).value.trim() || !$('#fxTo', d).value.trim()) {
+        e.preventDefault(); $('#fxErr', d).textContent = 'Enter both the misheard words and the replacement.';
+      }
+    });
+    d.onclose = () => {
+      if (d.returnValue !== 'ok') return res(false);
+      const from = $('#fxFrom', d).value.trim(), to = $('#fxTo', d).value.trim();
+      const next = getCustomWords().filter(w => w.from.toLowerCase() !== from.toLowerCase());
+      next.push({ from, to }); saveCustomWords(next);
+      if (ta) {
+        const sep = 'A-Za-z0-9\\u00C0-\\u024F\\u1E00-\\u1EFF';
+        ta.value = ta.value.replace(new RegExp(`(^|[^${sep}])${escReg(from)}(?=[^${sep}]|$)`, 'gi'), (_, p1) => p1 + to);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      toast(`Saved: ${from} → ${to}`);
+      res(true);
+    };
+  });
 }
 
 /* ================= PIN lock ================= */
@@ -604,6 +700,7 @@ function lock() {
     e.preventDefault();
     if (await checkPin($('#pin').value)) {
       locked = false; document.body.classList.remove('locked');
+      unlockTodayTheme();
       route(); checkReminders(); flushPending();
     } else { $('#lerr').textContent = 'That PIN isn’t right.'; $('#pin').value = ''; }
   };
@@ -982,6 +1079,9 @@ async function noteForm(clientId, noteId) {
   const orbHtml = '<button type="button" class="orb" id="orb" data-for="g-in" aria-label="Start talking"><span class="ring"></span><span class="ring r2"></span>' + ICON_MIC + '</button><div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>';
   const wire = () => $$('.mic, .orb').forEach(b => b.onclick = () => { if (navigator.vibrate) navigator.vibrate(8); toggleDictation(b, $('#' + b.dataset.for)); });
 
+  const kupuHtml = `<div class="chips kupubar" aria-label="Insert te reo Māori kupu">${KUPU_BAR.map(k => `<button type="button" class="chip kupu" data-kupu="${esc(k)}">${esc(k)}</button>`).join('')}</div>`;
+  const fixLastHtml = `<div class="fixlast" id="fixlast" hidden><span>Heard: “<b id="fixlastText"></b>”</span><button type="button" class="btn ghost small" id="fixlastBtn">Fix word</button></div>`;
+
   function drawGuide() {
     stopDictation();
     const key = FIELD_KEYS[step];
@@ -994,10 +1094,12 @@ async function noteForm(clientId, noteId) {
     } else if (key === 'childSighted') {
       body = '<div class="bigyn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>';
     } else if (key === 'purpose') {
-      body = `${orbHtml}<input id="g-in" type="text" autocomplete="off" placeholder="e.g. first home visit" value="${esc(vals[key])}">`;
+      body = `${orbHtml}<input id="g-in" type="text" autocomplete="off" placeholder="e.g. first home visit" value="${esc(vals[key])}">${kupuHtml}${fixLastHtml}`;
     } else {
       body = `${orbHtml}<textarea id="g-in" rows="6" placeholder="Your words appear here, one bullet per line. You can edit them.">${esc(vals[key])}</textarea>
-        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>`;
+        ${kupuHtml}${fixLastHtml}
+        <label class="switchrow compact"><input type="checkbox" id="polish"${localStorage.getItem('cf_polish') === '0' ? '' : ' checked'}><span>Professional wording</span></label>
+        <label class="switchrow compact"><input type="checkbox" id="maoriBoost"${localStorage.getItem('cf_maori_boost') === '1' ? ' checked' : ''}><span>Māori soundalike boost</span></label>`;
     }
     app.innerHTML = `${head('New note', `#/client/${clientId}`)}
       <p class="sub">${esc(c.name)}</p>
@@ -1013,8 +1115,14 @@ async function noteForm(clientId, noteId) {
     $('#greview').onclick = () => { mode = 'review'; draw(); };
     wire();
     const gi = $('#g-in');
-    if (gi) gi.addEventListener('input', () => { change(key, gi.value); syncNext(); });
+    if (gi) {
+      gi.addEventListener('input', () => { change(key, gi.value); syncNext(); });
+      $$('[data-kupu]').forEach(b => b.onclick = () => insertAtCursor(gi, b.dataset.kupu));
+      const flb = $('#fixlastBtn');
+      if (flb) flb.onclick = () => { if (lastDictation?.raw) fixWordDialog(lastDictation.raw, gi); };
+    }
     const pol = $('#polish'); if (pol) pol.onchange = e => localStorage.setItem('cf_polish', e.target.checked ? '1' : '0');
+    const mb = $('#maoriBoost'); if (mb) mb.onchange = e => localStorage.setItem('cf_maori_boost', e.target.checked ? '1' : '0');
     if (key === 'childSighted') {
       const paint = () => $$('.bigyn button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.v.toLowerCase() === (vals.childSighted || '').trim().toLowerCase())));
       paint();
@@ -1055,6 +1163,7 @@ async function noteForm(clientId, noteId) {
         <div class="progress" id="prog" role="status"><div class="ptext"><strong id="pcount"></strong><span id="plabel"></span></div><div class="pbar"><i id="pfill"></i></div>
           <div class="chips">${FIELD_KEYS.map(k => `<button type="button" class="chip" data-k="${k}">${ICON_CHECK}${CHIP_LABELS[k]}</button>`).join('')}</div></div>
         ${!n ? '<button type="button" class="btn ghost" id="tosteps">Back to steps</button>' : ''}
+        <div class="card kupu-card"><p class="hint" style="margin:0 0 .4rem">Tap a kupu to insert into the active field</p>${kupuHtml}${fixLastHtml}</div>
         <div class="sect"><div class="shead"><label for="f-visitDate">Date</label></div><input id="f-visitDate" type="date" required value="${esc(vals.visitDate)}"></div>
         ${HEAD_FIELDS.map(([k, l, ph]) => sect(k, l, `<input id="f-${k}" type="text" autocomplete="off" placeholder="${ph}" value="${esc(vals[k])}">`, k === 'childSighted' ? '<div class="seg" id="yn" role="radiogroup" aria-label="Child sighted"><button type="button" role="radio" data-v="Yes">Yes</button><button type="button" role="radio" data-v="No">No</button></div>' : '')).join('')}
         ${SECTIONS.map(([k, l]) => sect(k, l, `<textarea id="f-${k}" rows="4" placeholder="One point per line. Each line becomes a bullet.">${esc(vals[k])}</textarea>`)).join('')}
@@ -1090,6 +1199,13 @@ async function noteForm(clientId, noteId) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
     });
     wire(); refresh();
+    let activeField = $('#f-general');
+    $('#nf').addEventListener('focusin', e => {
+      if (e.target.matches('textarea, input[type="text"]')) activeField = e.target;
+    });
+    $$('[data-kupu]').forEach(b => b.onclick = () => insertAtCursor(activeField, b.dataset.kupu));
+    const flb = $('#fixlastBtn');
+    if (flb) flb.onclick = () => { if (lastDictation?.raw) fixWordDialog(lastDictation.raw, lastDictation.ta || activeField); };
     const ts = $('#tosteps'); if (ts) ts.onclick = () => { mode = 'guide'; step = 0; draw(); };
     $('#nf').onsubmit = async e => { e.preventDefault(); await save(true); location.hash = `#/client/${clientId}`; };
     $('#wordbtn').onclick = async () => {
@@ -1124,6 +1240,10 @@ async function remindersView() {
 async function settingsView() {
   const perm = 'Notification' in window ? Notification.permission : 'unsupported';
   const isLight = document.documentElement.dataset.theme === 'light';
+  const unlocked = getUnlockedThemes();
+  const allUnlocked = allThemesUnlocked();
+  const hasCustomBg = !!(customBgCache || await ASSETS.get('customBg'));
+  if (hasCustomBg && !customBgCache) customBgCache = await ASSETS.get('customBg');
   const cloudSection = !cloudConfigured()
     ? '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Supabase setup is needed before you can sign in. Follow SUPABASE-SETUP.md, then add the project URL and public key to supabase-config.js.</p></section>'
     : cloudUser
@@ -1131,17 +1251,38 @@ async function settingsView() {
       : '<section class="section card"><h2 style="margin-top:0">Email login and cloud sync</h2><p class="hint">Sign in on each device to sync notes and reminders. Your existing device data will be merged into this account on first sync.</p><label for="cloudemail">Email</label><input id="cloudemail" type="email" autocomplete="email"><label for="cloudpass" style="margin-top:.6rem">Password</label><input id="cloudpass" type="password" autocomplete="current-password"><div class="actions"><button class="btn" id="cloudlogin" type="button">Sign in</button><button class="btn ghost" id="cloudsignup" type="button">Create account</button></div><p class="hint" id="cloudstatus" role="status"></p></section>';
   app.innerHTML = `<header class="hero"><h1>Settings</h1></header>
     <section class="section card"><h2 style="margin-top:0">Appearance</h2>
-      <p class="hint">Choose the look that feels comfortable. Your choice is saved on this device; pick a theme below, or leave it on Auto to change with the weekday.</p>
+      <p class="hint">Defaults to dark appearance. Choose what feels comfortable on this device.</p>
       <label class="switchrow compact theme-switch"><input id="themeToggle" type="checkbox" role="switch" aria-label="Use light appearance" ${isLight ? 'checked' : ''}><span>Light appearance <small id="themeName">${isLight ? 'On' : 'Off · dark appearance active'}</small></span></label></section>
-    <section class="section card"><h2 style="margin-top:0">Theme</h2>
-      <p class="hint">Choose one of the seven themes, or Auto to change it each day.</p>
-      <div id="themegrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:.6rem;margin-top:.6rem">
-        <button type="button" data-pick="auto" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><span style="display:flex;align-items:center;justify-content:center;height:72px;border-radius:10px;background:linear-gradient(135deg,${AROHA_CENTRES.map(c => c.color).join(',')});font-weight:600;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.6)">Auto</span><small style="display:block;padding:.25rem .1rem">Changes daily</small></button>
-        ${AROHA_CENTRES.map(c => `<button type="button" data-pick="${c.key}" aria-pressed="false" style="padding:0;border:2px solid transparent;border-radius:14px;background:none;color:inherit;font:inherit;text-align:center;cursor:pointer"><img src="https://qwintzbeatz.github.io/AROHA/${c.gif}" alt="" loading="lazy" style="display:block;width:100%;height:72px;object-fit:cover;border-radius:10px"><small style="display:block;padding:.25rem .1rem">${esc(c.day)} · ${esc(c.name.replace('Third eye · ', ''))}</small></button>`).join('')}
-      </div></section>
+    <section class="section card"><h2 style="margin-top:0">Theme backgrounds</h2>
+      <p class="hint">${allUnlocked ? 'All 7 weekday themes unlocked! Auto daily changes and Custom backgrounds are available.' : `Open Case Flow on each weekday to unlock its background (${unlocked.length}/7 unlocked). Unlock all 7 to enable Auto daily changes and Custom backgrounds.`}</p>
+      <div id="themegrid" class="theme-grid">
+        <button type="button" class="theme-tile" data-pick="default" aria-pressed="false">
+          <span class="theme-preview theme-plain">Default</span>
+          <small>Plain ${isLight ? 'light' : 'dark'}</small>
+        </button>
+        <button type="button" class="theme-tile${allUnlocked ? '' : ' locked-tile'}" data-pick="auto" aria-pressed="false">
+          <span class="theme-preview" style="background:linear-gradient(135deg,${AROHA_CENTRES.map(c => c.color).join(',')})">${allUnlocked ? 'Auto' : '🔒 Auto'}</span>
+          <small>${allUnlocked ? 'Changes daily' : `Unlock 7/7 (${unlocked.length}/7)`}</small>
+        </button>
+        <button type="button" class="theme-tile${allUnlocked ? '' : ' locked-tile'}" data-pick="custom" aria-pressed="false">
+          ${allUnlocked && customBgCache
+            ? `<img src="${customBgCache}" alt="" class="theme-preview-img"><small>Custom · tap to use</small>`
+            : `<span class="theme-preview theme-custom">${allUnlocked ? '+ Custom' : '🔒 Custom'}</span><small>${allUnlocked ? 'Your photo/GIF' : `Unlock 7/7 (${unlocked.length}/7)`}</small>`}
+        </button>
+        ${AROHA_CENTRES.map(c => {
+          const isUnl = unlocked.includes(c.key);
+          return `<button type="button" class="theme-tile${isUnl ? '' : ' locked-tile'}" data-pick="${c.key}" aria-pressed="false">
+            <img src="https://qwintzbeatz.github.io/AROHA/${c.gif}" alt="" loading="lazy" class="theme-preview-img">
+            <small>${isUnl ? '' : '🔒 '}${esc(c.day)} · ${esc(c.name.replace('Third eye · ', ''))}</small>
+          </button>`;
+        }).join('')}
+      </div>
+      ${allUnlocked ? `<div class="actions" style="margin-top:.75rem"><button type="button" class="btn ghost small" id="pickCustomBg">${customBgCache ? 'Change custom background' : 'Upload custom photo/GIF'}</button>${customBgCache ? '<button type="button" class="btn ghost small danger-text" id="clearCustomBg">Remove custom</button>' : ''}<input id="customBgFile" type="file" accept="image/*" hidden></div>` : ''}
+    </section>
           <section class="section card"><h2 style="margin-top:0">Dictation</h2>
       <label class="switchrow compact"><input id="bulletSound" type="checkbox" ${localStorage.getItem('cf_bullet_sound') === '0' ? '' : 'checked'}><span>Tick sound when a bullet is added</span></label>
       <label class="switchrow compact"><input id="planTasks" type="checkbox" ${localStorage.getItem('cf_plan_tasks') === '0' ? '' : 'checked'}><span>Show Plan bullets in Tasks</span></label>
+      <label class="switchrow compact"><input id="maoriBoostSetting" type="checkbox" ${localStorage.getItem('cf_maori_boost') === '1' ? 'checked' : ''}><span>Māori soundalike boost (aggressive voice fixes)</span></label>
       <div style="margin-top:.9rem;padding-top:.8rem;border-top:1px solid var(--line)">
         <h3 style="margin:0 0 .35rem;font-size:1rem">Māori kupu &amp; custom word fixes</h3>
         <p class="hint">Built-in rules format your abbreviations (AOD, CAMHS, MOC, FOC, F/U, etc.) and common te reo Māori kupu. Add extra fixes below for local iwi, marae, hapū, or words speech recognition mishears.</p>
@@ -1169,20 +1310,60 @@ async function settingsView() {
       <button class="btn ghost" id="export" type="button">Export backup</button>
       <button class="btn ghost" id="import" type="button">Restore from backup</button><input id="file" type="file" accept="application/json,.json" hidden></section>`;
   const paintThemePick = () => {
-    const cur = localStorage.getItem('cf_day_theme') || 'auto';
+    const cur = getActiveThemeChoice();
     $$('#themegrid [data-pick]').forEach(b => {
       const on = b.dataset.pick === cur, c = AROHA_CENTRES.find(x => x.key === b.dataset.pick);
       b.setAttribute('aria-pressed', String(on));
       b.style.borderColor = on ? (c ? c.color : 'var(--day-color, currentColor)') : 'transparent';
     });
   };
-  $$('#themegrid [data-pick]').forEach(b => b.onclick = () => {
-    if (b.dataset.pick === 'auto') localStorage.removeItem('cf_day_theme'); else localStorage.setItem('cf_day_theme', b.dataset.pick);
-    applyDailyColor(); paintThemePick(); toast(b.dataset.pick === 'auto' ? 'Theme will change daily.' : 'Theme saved.');
+  $$('#themegrid [data-pick]').forEach(b => b.onclick = async () => {
+    const pick = b.dataset.pick;
+    if (pick === 'auto' && !allThemesUnlocked()) { toast(`Unlock all 7 weekday themes first (${getUnlockedThemes().length}/7).`); return; }
+    if (pick === 'custom') {
+      if (!allThemesUnlocked()) { toast(`Unlock all 7 weekday themes first (${getUnlockedThemes().length}/7).`); return; }
+      if (!customBgCache && !(await ASSETS.get('customBg'))) { $('#customBgFile')?.click(); return; }
+    }
+    const centre = AROHA_CENTRES.find(x => x.key === pick);
+    if (centre && !getUnlockedThemes().includes(pick)) {
+      toast(`Open Case Flow on ${centre.day} to unlock ${centre.name}.`);
+      return;
+    }
+    if (pick === 'default') localStorage.removeItem('cf_day_theme');
+    else localStorage.setItem('cf_day_theme', pick);
+    await applyDailyColor(); paintThemePick();
+    toast(pick === 'default' ? 'Using plain default appearance.' : pick === 'auto' ? 'Theme will change daily.' : pick === 'custom' ? 'Custom background applied.' : 'Theme saved.');
   });
+  if (allUnlocked) {
+    $('#pickCustomBg').onclick = () => $('#customBgFile').click();
+    $('#customBgFile').onchange = e => {
+      const f = e.target.files[0]; if (!f) return;
+      if (f.size > 6 * 1024 * 1024) { toast('Choose an image or GIF under 6 MB.'); return; }
+      const r = new FileReader();
+      r.onload = async () => {
+        customBgCache = String(r.result || '');
+        await ASSETS.put('customBg', customBgCache);
+        localStorage.setItem('cf_day_theme', 'custom');
+        await applyDailyColor();
+        toast('Custom background saved.');
+        settingsView();
+      };
+      r.readAsDataURL(f);
+    };
+    const clearBtn = $('#clearCustomBg');
+    if (clearBtn) clearBtn.onclick = async () => {
+      customBgCache = '';
+      await ASSETS.del('customBg');
+      if (localStorage.getItem('cf_day_theme') === 'custom') localStorage.removeItem('cf_day_theme');
+      await applyDailyColor();
+      toast('Custom background removed.');
+      settingsView();
+    };
+  }
   paintThemePick();
   $('#bulletSound').onchange = e => localStorage.setItem('cf_bullet_sound', e.target.checked ? '1' : '0');
   $('#planTasks').onchange = e => localStorage.setItem('cf_plan_tasks', e.target.checked ? '1' : '0');
+  $('#maoriBoostSetting').onchange = e => localStorage.setItem('cf_maori_boost', e.target.checked ? '1' : '0');
   const paintCustomWords = () => {
     const words = getCustomWords();
     $('#cwList').innerHTML = words.map((w, i) => `<li class="row"><div class="grow"><b>${esc(w.from)} → ${esc(w.to)}</b></div><button class="icon-btn" type="button" data-cw="${i}" aria-label="Remove fix">${ICON_TRASH}</button></li>`).join('');
@@ -1220,6 +1401,7 @@ async function settingsView() {
       cloudUser = result.data.user;
       let syncError = '';
       try { await syncCloud({ quiet: true }); } catch (e) { syncError = e.message || 'Could not sync yet.'; }
+      unlockTodayTheme();
       settingsView(); if (syncError) $('#cloudstatus').textContent = `Signed in, but sync failed: ${syncError}`;
     };
     $('#cloudlogin').onclick = () => submitAuth('login');
@@ -1238,7 +1420,12 @@ async function settingsView() {
   }
   $('#savemail').onclick = () => { localStorage.setItem('cf_email', $('#mail').value.trim()); toast('Email saved.'); };
   $('#export').onclick = async () => {
-    const data = { app: 'case-flow', version: 1, exportedAt: new Date().toISOString(), clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'), tasks: getManualTasks(), customWords: getCustomWords() };
+    const data = {
+      app: 'case-flow', version: 1, exportedAt: new Date().toISOString(),
+      clients: await DB.all('clients'), notes: await DB.all('notes'), reminders: await DB.all('reminders'),
+      tasks: getManualTasks(), customWords: getCustomWords(),
+      unlockedThemes: getUnlockedThemes(), dayTheme: localStorage.getItem('cf_day_theme') || 'default',
+    };
     download(`case-flow-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data), 'application/json');
   };
   $('#import').onclick = () => $('#file').click();
@@ -1251,12 +1438,17 @@ async function settingsView() {
       for (const s of ['clients', 'notes', 'reminders']) { await DB.clear(s); for (const o of d[s] || []) await DB.put(s, o); }
       if (Array.isArray(d.tasks)) saveManualTasks(d.tasks); else localStorage.removeItem(TASKS_KEY);
       if (Array.isArray(d.customWords)) saveCustomWords(d.customWords); else localStorage.removeItem(CUSTOM_WORDS_KEY);
+      if (Array.isArray(d.unlockedThemes)) saveUnlockedThemes(d.unlockedThemes); else localStorage.removeItem(UNLOCKED_THEMES_KEY);
+      if (d.dayTheme && d.dayTheme !== 'default') localStorage.setItem('cf_day_theme', d.dayTheme); else localStorage.removeItem('cf_day_theme');
+      await applyDailyColor();
       toast('Backup restored.'); location.hash = '#/';
     } catch { toast('That file isn’t a Case Flow backup.'); }
   };
 }
 
-/* ================= Daily theme colours ================= */
+/* ================= Daily theme unlocks & backgrounds ================= */
+const UNLOCKED_THEMES_KEY = 'cf_unlocked_themes';
+let customBgCache = '';
 const AROHA_CENTRES = [
   { key: 'sacral', day: 'Monday', name: 'Creativity', color: '#c9803d', gif: 'golden_meditation_loop.gif', focus: 'Feeling, connection, and making space for creative energy.' },
   { key: 'solar', day: 'Tuesday', name: 'Agency', color: '#d3ab3f', gif: 'golden_hex_loop.gif', focus: 'Confidence, choice, and taking purposeful action.' },
@@ -1266,12 +1458,68 @@ const AROHA_CENTRES = [
   { key: 'root', day: 'Saturday', name: 'Foundation', color: '#b8443a', gif: 'meditation_loop.gif', focus: 'Grounding, safety, and the things that help us feel steady.' },
   { key: 'crown', day: 'Sunday', name: 'Crown', color: '#8a5aa8', gif: 'lavender_loop.gif', focus: 'Purpose, belonging, and connection to something larger.' },
 ];
-function applyDailyColor() {
+const VALID_THEME_KEYS = new Set(AROHA_CENTRES.map(c => c.key));
+function getUnlockedThemes() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(UNLOCKED_THEMES_KEY) || '[]');
+    return Array.isArray(arr) ? [...new Set(arr.filter(k => VALID_THEME_KEYS.has(k)))] : [];
+  } catch { return []; }
+}
+function saveUnlockedThemes(list) {
+  localStorage.setItem(UNLOCKED_THEMES_KEY, JSON.stringify([...new Set(list.filter(k => VALID_THEME_KEYS.has(k)))]));
+}
+const allThemesUnlocked = () => getUnlockedThemes().length >= AROHA_CENTRES.length;
+function todayCentre() {
   const dayName = new Intl.DateTimeFormat('en-NZ', { weekday: 'long' }).format(new Date());
-  const chosen = localStorage.getItem('cf_day_theme');
-  const centre = AROHA_CENTRES.find(c => c.key === chosen) || AROHA_CENTRES.find(c => c.day === dayName);
+  return AROHA_CENTRES.find(c => c.day === dayName);
+}
+function unlockTodayTheme({ quiet = false } = {}) {
+  const centre = todayCentre();
   if (!centre) return false;
-  const root = document.documentElement, changed = root.dataset.dayColor !== centre.key;
+  const unlocked = getUnlockedThemes();
+  if (unlocked.includes(centre.key)) return false;
+  const next = [...unlocked, centre.key];
+  saveUnlockedThemes(next);
+  if (!quiet) {
+    toast(next.length >= AROHA_CENTRES.length
+      ? `Unlocked ${centre.day} (${centre.name}) — all 7 unlocked! Auto & Custom themes are ready in Settings.`
+      : `Unlocked today’s theme: ${centre.day} · ${centre.name} (${next.length}/7).`);
+  }
+  return true;
+}
+function getActiveThemeChoice() {
+  const raw = localStorage.getItem('cf_day_theme') || 'default';
+  if (raw === 'default') return 'default';
+  if (raw === 'auto' || raw === 'custom') return allThemesUnlocked() ? raw : 'default';
+  return getUnlockedThemes().includes(raw) ? raw : 'default';
+}
+async function applyDailyColor() {
+  const choice = getActiveThemeChoice();
+  const root = document.documentElement;
+  if (choice === 'default') {
+    const changed = root.dataset.dayColor !== 'default';
+    root.dataset.dayColor = 'default';
+    root.style.setProperty('--day-color', '#cf9d4e');
+    root.style.setProperty('--day-gif', 'none');
+    return changed;
+  }
+  if (choice === 'custom') {
+    if (!customBgCache) customBgCache = await ASSETS.get('customBg') || '';
+    if (!customBgCache) {
+      root.dataset.dayColor = 'default';
+      root.style.setProperty('--day-color', '#cf9d4e');
+      root.style.setProperty('--day-gif', 'none');
+      return false;
+    }
+    const changed = root.dataset.dayColor !== 'custom';
+    root.dataset.dayColor = 'custom';
+    root.style.setProperty('--day-color', '#cf9d4e');
+    root.style.setProperty('--day-gif', `url("${customBgCache}")`);
+    return changed;
+  }
+  const centre = choice === 'auto' ? todayCentre() : AROHA_CENTRES.find(c => c.key === choice);
+  if (!centre) return false;
+  const changed = root.dataset.dayColor !== centre.key;
   root.dataset.dayColor = centre.key;
   root.style.setProperty('--day-color', centre.color);
   root.style.setProperty('--day-gif', `url("https://qwintzbeatz.github.io/AROHA/${centre.gif}")`);
@@ -1541,17 +1789,18 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
   applyDailyColor();
   if (hasPin() && !locked && Date.now() - hiddenAt > 60000) lock();
-  else if (!locked) checkReminders();
+  else if (!locked) { unlockTodayTheme(); checkReminders(); }
 });
 window.addEventListener('hashchange', route);
 
 (async function init() {
   try { await dbReady; } catch { app.innerHTML = '<p class="empty">Case Flow can’t store data in this browser. Turn off private browsing and try again.</p>'; return; }
+  await applyDailyColor();
   await sweepDuplicateNotes().catch(() => {});
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   await initCloud().catch(() => {});
-  if (hasPin()) lock(); else { route(); checkReminders(); }
+  if (hasPin()) lock(); else { unlockTodayTheme(); route(); checkReminders(); }
   setInterval(checkReminders, 15000);
   setInterval(() => {
     applyDailyColor();

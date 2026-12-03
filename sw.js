@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE = 'caseflow-v25';   // bumped
+const CACHE = 'caseflow-v26';   // bumped
 const ASSETS = [
   './',
   './index.html',
